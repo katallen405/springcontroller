@@ -7,7 +7,8 @@ test spring's K and D go into the CSV by hand.
 ## Every arm, every session
 
 **Bring**
-- [ ] Force gauge (peak-hold + live, hook). Not needed on the UR3e.
+- [ ] Digital force gauge with a hook, and peak-hold (shows the maximum since reset) and live modes.
+  Not needed on the UR3e or with the camera spring balance, which record the force themselves.
 - [ ] Or instead of the gauge: the analog spring balance in the cord, plus a webcam watching it
   (records the force in the bag, so nothing to write down). Calibrated once, in N:
   `ros2 run springcontroller spring_balance_calibrate --full-scale <N> --units N`
@@ -212,8 +213,8 @@ At each test pose, one axis at a time (cord along a taped axis line):
 | # | Springs | Label, then do | Repeats |
 |---|---|---|---|
 | 1 | none | `label drift +x`: hold the tip still 1 s, open your hand away, let it drift 2–4 s, catch it | 3 |
-| 2 | none | `label breakaway +x`: gauge on peak-hold; raise the pull slowly over ~3 s until it moves; stop | 3, then 3 with `-x` |
-| 3 | none | `label pull 3N +x`: gauge on live; hold that force steady ~1 s while the tip moves 5–10 cm; let go. Then `pull 5N`, `pull 8N` | 1 per force, both directions if you can |
+| 2 | none | `label breakaway +x`: raise the pull slowly over ~3 s until it moves; stop. Digital gauge only: set it to peak-hold, so it keeps showing the maximum after the arm slips, write that down, and reset it before the next try | 3, then 3 with `-x` |
+| 3 | none | `label pull 3N +x`: hold that force steady ~1 s (digital gauge: live reading, to watch while you hold) while the tip moves 5–10 cm; let go. Then `pull 5N`, `pull 8N` | 1 per force, both directions if you can |
 | 4 | one tip spring, 50–100 N/m, D = 0 (restart the spring launch with the test-spring YAML) | `label oscillation K80 D0`: push the tip ~3 cm to the tape mark, hold 1 s, let go cleanly, hands off 3 s | 3 |
 | 5 | one tip spring, sweep K ×1.4 per step at a few D | `label stability K80 D0`: as oscillation, ~2 cm push. Next `K112`, `K157`, … | 1 per (K, D); stop a D row at the first buzz or swing that doesn't die out |
 
