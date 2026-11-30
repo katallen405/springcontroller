@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from springcontroller.spring_balance_vision import (
-    Calibration, Tracker, capture_template, read_balance)
+    Calibration, Tracker, capture_template, read_balance, round_sig)
 
 
 def make_scale(pointer_t, shift=(0, 0), tilt_deg=0.0, mirror=False):
@@ -77,3 +77,12 @@ def test_save_load_roundtrip(tmp_path):
     c2 = Calibration.load(str(tmp_path / "c.yaml"))
     assert c2.p0 == pytest.approx(cal.p0) and c2.p1 == pytest.approx(cal.p1)
     assert c2.template.shape == cal.template.shape
+
+
+@pytest.mark.parametrize("x, expected", [
+    (0.17076086956521752, 0.171), (1.23456, 1.23), (4.9999, 5.0),
+    (0.0123456, 0.0123), (-0.04567, -0.0457), (12.345, 12.3), (0.0, 0.0)])
+def test_round_sig(x, expected):
+    assert round_sig(x, 3) == expected
+    assert len(repr(round_sig(x, 3)).replace("-", "").replace(".", "")
+               .lstrip("0")) <= 3

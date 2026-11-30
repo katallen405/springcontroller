@@ -98,6 +98,16 @@ class Calibration:
         )
 
 
+def round_sig(x: float, sig: int = 3) -> float:
+    """Round x to `sig` significant figures (0, nan and inf pass through).
+
+    The camera resolves roughly 0.03 N per pixel, so more digits than this
+    on the published force would be noise, not information."""
+    if sig <= 0 or x == 0 or not np.isfinite(x):
+        return float(x)
+    return float(f"{x:.{sig}g}")
+
+
 def template_box(p0, p1, image_shape, margin: int = 40):
     """Axis-aligned box (x0, y0, x1, y1) around the p0..p1 segment."""
     h, w = image_shape[:2]

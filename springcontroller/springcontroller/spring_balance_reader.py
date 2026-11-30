@@ -35,6 +35,8 @@ width, height     int    1920, 1080
 image_topic       str    ""     (non-empty: subscribe instead of capturing)
 min_contrast      float  25.0
 median_window     int    5      (frames; 1 disables smoothing)
+significant_figures int  3      (published force is rounded to this many
+                                 significant figures; 0 disables rounding)
 track             bool   true   (template-track the balance if it moves)
 frame_id          str    "spring_balance"
 debug_full_frame  bool   false  (debug image of the whole frame, not a crop)
@@ -57,7 +59,8 @@ import cv2
 from cv_bridge import CvBridge
 
 from springcontroller.spring_balance_vision import (
-    Calibration, Tracker, read_balance, draw_overlay, template_box)
+    Calibration, Tracker, read_balance, draw_overlay, round_sig,
+    template_box)
 
 DEFAULT_CAL = os.path.expanduser("~/.ros/spring_balance.yaml")
 
@@ -73,6 +76,7 @@ class SpringBalanceReader(Node):
         self.declare_parameter("image_topic", "")
         self.declare_parameter("min_contrast", 25.0)
         self.declare_parameter("median_window", 5)
+        self.declare_parameter("significant_figures", 3)
         self.declare_parameter("track", True)
         self.declare_parameter("frame_id", "spring_balance")
         self.declare_parameter("debug_full_frame", False)
@@ -87,6 +91,7 @@ class SpringBalanceReader(Node):
         self.tracker = Tracker(self.cal) if gp("track") else None
         self.min_contrast = float(gp("min_contrast"))
         self.window = deque(maxlen=max(1, int(gp("median_window"))))
+        self.sig_figs = int(gp("significant_figures"))
         self.frame_id = gp("frame_id")
         self.debug_full = bool(gp("debug_full_frame"))
         self.bridge = CvBridge()
@@ -159,7 +164,8 @@ class SpringBalanceReader(Node):
         ok = r.contrast >= self.min_contrast
         if ok:
             self.window.append(r.force)
-            force = float(np.median(self.window))
+            force = round_sig(float(np.median(self.window)),
+                              self.sig_figs)
             self.pub_force.publish(Float64(data=force))
             w = WrenchStamped()
             w.header.stamp = stamp
