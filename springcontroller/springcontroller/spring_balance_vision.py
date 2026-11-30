@@ -40,6 +40,8 @@ Because only the fraction t along the calibrated segment matters, the
 reading is unaffected by image mirroring, zoom, or the scale being tilted.
 """
 
+import os
+import time
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
@@ -68,9 +70,14 @@ class Calibration:
     template_origin: Optional[Tuple[int, int]] = None
     # Force reading with nothing hanging (set by tare); subtracted.
     zero_offset: float = 0.0
+    # Reference image for feature tracking: grayscale crop of the face
+    # around the slot at calibration, and its top-left pixel in the frame.
+    reference: Optional[np.ndarray] = field(default=None, repr=False)
+    reference_origin: Optional[Tuple[int, int]] = None
 
     # ---- persistence ------------------------------------------------------
-    def save(self, path: str, template_path: Optional[str] = None) -> None:
+    def save(self, path: str, template_path: Optional[str] = None,
+             reference_path: Optional[str] = None) -> None:
         data = {
             "p0": [float(v) for v in self.p0],
             "p1": [float(v) for v in self.p1],
@@ -82,10 +89,18 @@ class Calibration:
             "template_origin": (list(self.template_origin)
                                 if self.template_origin else None),
             "template_file": None,
+            "reference_origin": (list(self.reference_origin)
+                                 if self.reference_origin else None),
+            "reference_file": None,
         }
         if self.template is not None and template_path:
             cv2.imwrite(template_path, self.template)
             data["template_file"] = template_path
+        if self.reference is not None:
+            reference_path = (reference_path
+                              or os.path.splitext(path)[0] + "_reference.png")
+            cv2.imwrite(reference_path, self.reference)
+            data["reference_file"] = reference_path
         with open(path, "w") as f:
             yaml.safe_dump(data, f, sort_keys=False)
 
@@ -96,6 +111,9 @@ class Calibration:
         template = None
         if d.get("template_file"):
             template = cv2.imread(d["template_file"], cv2.IMREAD_GRAYSCALE)
+        reference = None
+        if d.get("reference_file"):
+            reference = cv2.imread(d["reference_file"], cv2.IMREAD_GRAYSCALE)
         return cls(
             p0=tuple(d["p0"]),
             p1=tuple(d["p1"]),
@@ -107,6 +125,9 @@ class Calibration:
             template=template,
             template_origin=(tuple(d["template_origin"])
                              if d.get("template_origin") else None),
+            reference=reference,
+            reference_origin=(tuple(d["reference_origin"])
+                              if d.get("reference_origin") else None),
         )
 
 
@@ -185,6 +206,195 @@ class Tracker:
         return self.offset
 
 
+# ---- feature tracking (position, rotation, distance, twist) ----------------
+
+# Reference region around the slot, in slot-length units: along the slot
+# from FACE_A0 to FACE_A1 (0 = zero tick, 1 = full scale), and FACE_HW to
+# each side. Sized for a flat-face balance whose face is ~half as wide as
+# the 0..full-scale span; the slot itself (SLOT_HW) is left out because the
+# pointer slides along it.
+FACE_A0, FACE_A1, FACE_HW, SLOT_HW = -0.25, 1.15, 0.28, 0.04
+
+
+def face_polygon(p0, p1, a0=FACE_A0, a1=FACE_A1, hw=FACE_HW) -> np.ndarray:
+    """4x2 corners of the oriented rectangle around the p0 -> p1 slot."""
+    p0 = np.asarray(p0, dtype=float)
+    p1 = np.asarray(p1, dtype=float)
+    seg = p1 - p0
+    length = float(np.linalg.norm(seg))
+    nrm = np.array([-seg[1], seg[0]]) / length
+    return np.array([p0 + a * seg + s * hw * length * nrm
+                     for a, s in ((a0, -1), (a1, -1), (a1, 1), (a0, 1))])
+
+
+def capture_reference(cal: Calibration, image_bgr: np.ndarray) -> None:
+    """Store the grayscale face crop used by FeatureTracker in `cal`."""
+    h, w = image_bgr.shape[:2]
+    poly = face_polygon(cal.p0, cal.p1)
+    x0, y0 = np.floor(poly.min(axis=0)).astype(int) - 4
+    x1, y1 = np.ceil(poly.max(axis=0)).astype(int) + 4
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(w, x1), min(h, y1)
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    cal.reference = gray[y0:y1, x0:x1].copy()
+    cal.reference_origin = (int(x0), int(y0))
+
+
+def _apply(A: np.ndarray, pts) -> np.ndarray:
+    pts = np.asarray(pts, dtype=float)
+    return pts @ A[:, :2].T + A[:, 2]
+
+
+@dataclass
+class Affine:
+    """Map from calibration-frame pixels to current-frame pixels."""
+    A: np.ndarray          # 2x3
+    inliers: int
+    matches: int
+
+    @property
+    def scale(self) -> float:
+        return float(np.sqrt(abs(np.linalg.det(self.A[:, :2]))))
+
+
+class FeatureTracker:
+    """Finds the balance face each frame with SIFT features and a RANSAC
+    affine fit, so the calibrated zero/full-scale points follow the
+    balance as it moves, tilts to any angle, changes distance, or twists
+    a little in a cord (foreshortening). An affine map keeps ratios along
+    a line, which is all the reading needs.
+
+    Each frame searches near the last pose (fast); after a failure it
+    searches the whole frame, at most every `reacquire_interval` s. When
+    the face appears large, the search image is downscaled so the slot is
+    about `track_px` long -- SIFT is scale invariant, and this keeps the
+    cost roughly constant. Measured on a 1080p frame: 0.1-0.6 px error at
+    the zero/full-scale points over 0.35-1.2x scale and any rotation,
+    5-60 ms per frame."""
+
+    def __init__(self, cal: Calibration, min_inliers: int = 12,
+                 ratio: float = 0.75, track_px: float = 300.0,
+                 reacquire_interval: float = 0.3,
+                 max_anisotropy: float = 2.5):
+        self.cal = cal
+        self.min_inliers = min_inliers
+        self.ratio = ratio
+        self.track_px = track_px
+        self.reacquire_interval = reacquire_interval
+        self.max_anisotropy = max_anisotropy
+        self.sift = cv2.SIFT_create(contrastThreshold=0.01)
+        self.matcher = cv2.BFMatcher(cv2.NORM_L2)
+        self.pose: Optional[Affine] = None   # last good pose
+        self.last_full_search = -1e9
+        self.status = "not started"
+        self.kp_ref = None
+        self.des_ref = None
+        if self.enabled:
+            self._build_reference()
+
+    @property
+    def enabled(self) -> bool:
+        return (self.cal.reference is not None
+                and self.cal.reference_origin is not None)
+
+    def _build_reference(self):
+        ref = self.cal.reference
+        ox, oy = self.cal.reference_origin
+        mask = np.zeros(ref.shape[:2], np.uint8)
+        off = np.array([ox, oy], dtype=float)
+        cv2.fillPoly(mask, [np.int32(np.round(
+            face_polygon(self.cal.p0, self.cal.p1) - off))], 255)
+        cv2.fillPoly(mask, [np.int32(np.round(
+            face_polygon(self.cal.p0, self.cal.p1, hw=SLOT_HW) - off))], 0)
+        kp, des = self.sift.detectAndCompute(ref, mask)
+        # Keypoints in full calibration-frame pixels.
+        self.pts_ref = np.float32([k.pt for k in kp]) + np.float32([ox, oy])
+        self.kp_ref, self.des_ref = kp, des
+        # Identity pose: the balance is where it was calibrated.
+        self.pose = Affine(np.hstack([np.eye(2), np.zeros((2, 1))]), 0, 0)
+
+    def _exclude_red(self, image_bgr, kp, des):
+        """Drop keypoints on strongly red pixels (the moving tape)."""
+        if not kp:
+            return kp, des
+        b, g, r = [image_bgr[..., i].astype(np.int16) for i in range(3)]
+        red = (r - (b + g) // 2) > 60
+        red = cv2.dilate(red.astype(np.uint8), np.ones((9, 9), np.uint8))
+        keep = [i for i, k in enumerate(kp)
+                if not red[min(int(k.pt[1]), red.shape[0] - 1),
+                           min(int(k.pt[0]), red.shape[1] - 1)]]
+        return [kp[i] for i in keep], (des[keep] if des is not None else None)
+
+    def _search(self, image_bgr, box, scale_hint) -> Optional[Affine]:
+        h, w = image_bgr.shape[:2]
+        x0, y0, x1, y1 = box
+        x0, y0 = max(0, int(x0)), max(0, int(y0))
+        x1, y1 = min(w, int(x1)), min(h, int(y1))
+        if x1 - x0 < 32 or y1 - y0 < 32:
+            return None
+        roi = image_bgr[y0:y1, x0:x1]
+        seg_px = scale_hint * float(np.linalg.norm(
+            np.subtract(self.cal.p1, self.cal.p0)))
+        k = min(1.0, self.track_px / max(seg_px, 1.0))
+        if k < 1.0:
+            roi = cv2.resize(roi, None, fx=k, fy=k,
+                             interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        kp, des = self.sift.detectAndCompute(gray, None)
+        kp, des = self._exclude_red(roi, kp, des)
+        if des is None or len(kp) < 3:
+            return None
+        pairs = self.matcher.knnMatch(self.des_ref, des, k=2)
+        good = [m for m, *rest in (p for p in pairs if len(p) == 2)
+                if m.distance < self.ratio * rest[0].distance]
+        if len(good) < self.min_inliers:
+            return None
+        src = self.pts_ref[[m.queryIdx for m in good]]
+        dst = (np.float32([kp[m.trainIdx].pt for m in good]) / k
+               + np.float32([x0, y0]))
+        A, inl = cv2.estimateAffine2D(
+            src, dst, method=cv2.RANSAC,
+            ransacReprojThreshold=max(2.0, 3.0 / k), maxIters=2000,
+            confidence=0.995)
+        if A is None or int(inl.sum()) < self.min_inliers:
+            return None
+        # Sanity: no mirror flip, sensible scale, limited squash (twist).
+        sv = np.linalg.svd(A[:, :2], compute_uv=False)
+        if (np.linalg.det(A[:, :2]) <= 0 or sv[1] < 0.1 or sv[0] > 10
+                or sv[0] / sv[1] > self.max_anisotropy):
+            return None
+        return Affine(A, int(inl.sum()), len(good))
+
+    def update(self, image_bgr: np.ndarray) -> Optional[Affine]:
+        """Pose for this frame, or None if the balance was not found
+        (blur, occlusion, out of view). Never raises."""
+        if not self.enabled:
+            return None
+        h, w = image_bgr.shape[:2]
+        pose = None
+        if self.pose is not None:
+            poly = _apply(self.pose.A, face_polygon(self.cal.p0,
+                                                    self.cal.p1))
+            c = poly.mean(axis=0)
+            half = (poly.max(axis=0) - poly.min(axis=0)) * 0.75 + 20
+            pose = self._search(image_bgr, (*(c - half), *(c + half)),
+                                self.pose.scale)
+            self.status = "tracked" if pose else "lost near last pose"
+        if pose is None:
+            now = time.monotonic()
+            if now - self.last_full_search >= self.reacquire_interval:
+                self.last_full_search = now
+                # Unknown size: assume half the calibration size so large
+                # frames are downscaled; SIFT tolerates the mismatch.
+                pose = self._search(image_bgr, (0, 0, w, h), 0.5)
+                self.status = "reacquired" if pose else "not found"
+        if pose is not None:
+            self.pose = pose
+        else:
+            self.pose = None
+        return pose
+
+
 @dataclass
 class Reading:
     t: float              # fraction along p0 -> p1 (0 = zero tick)
@@ -225,13 +435,23 @@ def redness_profile(image_bgr: np.ndarray, p0, p1, half_width: float,
 
 
 def read_balance(image_bgr: np.ndarray, cal: Calibration,
-                 offset=(0.0, 0.0)) -> Reading:
+                 offset=(0.0, 0.0), affine: Optional["Affine"] = None
+                 ) -> Reading:
     """Locate the pointer and convert to force. Never raises on a bad
-    image; check `contrast` to decide whether to trust the result."""
-    off = np.asarray(offset, dtype=float)
-    p0 = np.asarray(cal.p0, dtype=float) + off
-    p1 = np.asarray(cal.p1, dtype=float) + off
-    ts, prof = redness_profile(image_bgr, p0, p1, cal.half_width_px)
+    image; check `contrast` to decide whether to trust the result.
+
+    `affine` (from FeatureTracker) maps the calibrated points into this
+    frame; otherwise `offset` (from the translation-only Tracker) shifts
+    them."""
+    half_width = cal.half_width_px
+    if affine is not None:
+        p0, p1 = _apply(affine.A, [cal.p0, cal.p1])
+        half_width = max(1.0, half_width * affine.scale)
+    else:
+        off = np.asarray(offset, dtype=float)
+        p0 = np.asarray(cal.p0, dtype=float) + off
+        p1 = np.asarray(cal.p1, dtype=float) + off
+    ts, prof = redness_profile(image_bgr, p0, p1, half_width)
     t, peak, contrast = pointer_centroid(ts, prof)
     raw = t * cal.full_scale
     return Reading(t=t, force=raw - cal.zero_offset, raw_force=raw,
@@ -262,9 +482,15 @@ def pointer_centroid(ts: np.ndarray, prof: np.ndarray):
 
 
 def draw_overlay(image_bgr: np.ndarray, cal: Calibration,
-                 reading: Optional[Reading], ok: bool) -> np.ndarray:
-    """Annotated copy of the image for a debug view / topic."""
+                 reading: Optional[Reading], ok: bool,
+                 affine: Optional["Affine"] = None) -> np.ndarray:
+    """Annotated copy of the image for a debug view / topic. With
+    `affine`, also outlines the tracked face (yellow)."""
     out = image_bgr.copy()
+    if affine is not None:
+        poly = _apply(affine.A, face_polygon(cal.p0, cal.p1))
+        cv2.polylines(out, [np.int32(np.round(poly))], True,
+                      (0, 220, 255), 2)
     if reading is None:
         return out
     p0 = tuple(int(round(v)) for v in reading.p0)

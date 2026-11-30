@@ -47,7 +47,13 @@ min_contrast      float  25.0
 median_window     int    5      (frames; 1 disables smoothing)
 significant_figures int  3      (published force is rounded to this many
                                  significant figures; 0 disables rounding)
-track             bool   true   (template-track the balance if it moves)
+tracking          str    "features"  how to follow the balance as it moves:
+                         "features" -- find the face every frame (SIFT +
+                           RANSAC affine): any position, tilt, distance, a
+                           little twist. Needs a calibration made with this
+                           version (it saves *_reference.png).
+                         "template" -- small sideways shifts only (old).
+                         "off"      -- balance must not move.
 frame_id          str    "spring_balance"
 debug_full_frame  bool   false  (debug image of the whole frame, not a crop)
 """
@@ -72,8 +78,8 @@ import cv2
 from cv_bridge import CvBridge
 
 from springcontroller.spring_balance_vision import (
-    Calibration, Tracker, read_balance, draw_overlay, round_sig,
-    template_box)
+    Calibration, FeatureTracker, Tracker, read_balance, draw_overlay,
+    round_sig, template_box)
 
 DEFAULT_CAL = os.path.expanduser("~/.ros/spring_balance.yaml")
 
@@ -90,7 +96,7 @@ class SpringBalanceReader(Node):
         self.declare_parameter("min_contrast", 25.0)
         self.declare_parameter("median_window", 5)
         self.declare_parameter("significant_figures", 3)
-        self.declare_parameter("track", True)
+        self.declare_parameter("tracking", "features")
         self.declare_parameter("frame_id", "spring_balance")
         self.declare_parameter("debug_full_frame", False)
 
@@ -102,7 +108,20 @@ class SpringBalanceReader(Node):
                 "spring_balance_calibrate")
         self.cal = Calibration.load(cal_path)
         self.cal_path = cal_path
-        self.tracker = Tracker(self.cal) if gp("track") else None
+        mode = str(gp("tracking")).lower()
+        if mode not in ("features", "template", "off"):
+            raise RuntimeError(f"tracking must be features|template|off, "
+                               f"not {mode!r}")
+        if mode == "features" and self.cal.reference is None:
+            self.get_logger().warn(
+                "Calibration has no reference image (made before feature "
+                "tracking); using template tracking, which only follows "
+                "small sideways shifts. Recalibrate to track the balance "
+                "as it moves.")
+            mode = "template"
+        self.tracker = {"features": FeatureTracker, "template": Tracker,
+                        "off": lambda cal: None}[mode](self.cal)
+        self.tracking_mode = mode
         self.min_contrast = float(gp("min_contrast"))
         self.window = deque(maxlen=max(1, int(gp("median_window"))))
         self.sig_figs = int(gp("significant_figures"))
@@ -123,7 +142,7 @@ class SpringBalanceReader(Node):
             f"Loaded calibration {cal_path}: 0 at {self.cal.p0}, "
             f"{self.cal.full_scale} {self.cal.units} at {self.cal.p1}, "
             f"zero offset {self.cal.zero_offset:+.3f} {self.cal.units}, "
-            f"tracking {'on' if self.tracker and self.tracker.enabled else 'off'}")
+            f"tracking: {self.tracking_mode}")
 
         self._stop = threading.Event()
         topic = gp("image_topic")
@@ -178,9 +197,21 @@ class SpringBalanceReader(Node):
                 f"{tuple(self.cal.image_size)}; recalibrate or set "
                 "width/height", throttle_duration_sec=5.0)
             return
-        offset = self.tracker.update(frame) if self.tracker else (0.0, 0.0)
-        r = read_balance(frame, self.cal, offset)
-        ok = r.contrast >= self.min_contrast
+        affine, r = None, None
+        if isinstance(self.tracker, FeatureTracker):
+            affine = self.tracker.update(frame)
+            if affine is not None:
+                r = read_balance(frame, self.cal, affine=affine)
+            why = ("balance not found in the image (moving fast, blocked, "
+                   "or out of view?)")
+        else:
+            offset = (self.tracker.update(frame) if self.tracker
+                      else (0.0, 0.0))
+            r = read_balance(frame, self.cal, offset)
+        if r is not None:
+            why = (f"pointer not found (contrast {r.contrast:.1f} < "
+                   f"{self.min_contrast}); is the scale blocked?")
+        ok = r is not None and r.contrast >= self.min_contrast
         if ok:
             if self._lost_since is not None:
                 # Drop pre-gap readings so the median reflects the balance
@@ -210,22 +241,23 @@ class SpringBalanceReader(Node):
             if self._lost_since is None:
                 self._lost_since = self._last_lost_warn = now
                 self.get_logger().warn(
-                    f"Pointer lost (contrast {r.contrast:.1f} < "
-                    f"{self.min_contrast}); is the scale blocked or moved? "
-                    "Not publishing until it is found again.")
+                    f"Lost: {why}. Not publishing until it is found again.")
             elif now - self._last_lost_warn >= 2.0:
                 # Timed by hand rather than throttle_duration_sec, whose
                 # clock starts at its own first call, not at the loss.
                 self._last_lost_warn = now
                 self.get_logger().warn(
-                    f"Pointer still not found after "
-                    f"{now - self._lost_since:.1f} s "
-                    f"(contrast {r.contrast:.1f})")
+                    f"Still lost after {now - self._lost_since:.1f} s: {why}")
 
         if self.pub_debug.get_subscription_count() > 0:
-            img = draw_overlay(frame, self.cal, r, ok)
-            if not self.debug_full:
-                x0, y0, x1, y1 = template_box(r.p0, r.p1, img.shape, 120)
+            img = draw_overlay(frame, self.cal, r, ok, affine)
+            if r is None:
+                cv2.putText(img, "balance not found", (30, 60),
+                            cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 0, 255), 3)
+                img = cv2.resize(img, None, fx=0.5, fy=0.5)
+            elif not self.debug_full:
+                margin = int(120 * (affine.scale if affine else 1.0))
+                x0, y0, x1, y1 = template_box(r.p0, r.p1, img.shape, margin)
                 img = img[y0:y1, x0:x1]
             msg = self.bridge.cv2_to_imgmsg(np.ascontiguousarray(img), "bgr8")
             msg.header.stamp = stamp

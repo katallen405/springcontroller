@@ -5,7 +5,8 @@ import numpy as np
 import pytest
 
 from springcontroller.spring_balance_vision import (
-    Calibration, Tracker, capture_template, read_balance, round_sig)
+    Calibration, FeatureTracker, Tracker, capture_reference,
+    capture_template, read_balance, round_sig)
 
 
 def make_scale(pointer_t, shift=(0, 0), tilt_deg=0.0, mirror=False,
@@ -18,6 +19,14 @@ def make_scale(pointer_t, shift=(0, 0), tilt_deg=0.0, mirror=False,
     for i in range(11):                                              # ticks
         y = 100 + 30 * i
         cv2.line(img, (215, y), (228, y), (40, 40, 40), 1)
+        cv2.putText(img, f"{i / 2:g}", (212, y + 4),                 # N
+                    cv2.FONT_HERSHEY_PLAIN, 0.8, (40, 40, 40), 1)
+        cv2.putText(img, str(50 * i), (168, y + 4),                  # g
+                    cv2.FONT_HERSHEY_PLAIN, 0.7, (40, 40, 40), 1)
+    cv2.putText(img, "SPRING", (172, 82), cv2.FONT_HERSHEY_PLAIN, 0.9,
+                (40, 40, 40), 1)
+    cv2.putText(img, "BALANCE", (168, 94), cv2.FONT_HERSHEY_PLAIN, 0.9,
+                (40, 40, 40), 1)
     py = int(round(100 + 300 * pointer_t))
     cv2.rectangle(img, (192, py - tab_half), (208, py + tab_half),
                   (90, 90, 220), -1)
@@ -116,3 +125,57 @@ def test_tare_offsets_reading_and_persists(tmp_path):
     cal.save(str(tmp_path / "c.yaml"), str(tmp_path / "t.png"))
     assert Calibration.load(str(tmp_path / "c.yaml")).zero_offset == \
         pytest.approx(cal.zero_offset)
+
+
+def moved(img, angle, scale, shift, size=(900, 900)):
+    """The balance image placed in a bigger frame, rotated/scaled/shifted
+    about its centre; returns (frame, 2x3 map from original pixels)."""
+    M = cv2.getRotationMatrix2D((200, 250), angle, scale)
+    M[:, 2] += np.array([450 - 200, 450 - 250]) + np.asarray(shift)
+    return (cv2.warpAffine(img, M, size, flags=cv2.INTER_CUBIC,
+                           borderValue=(120, 120, 120)), M)
+
+
+def feature_cal():
+    base = make_scale(0.0, tab_half=10)
+    frame, M = moved(base, 0, 1.0, (0, 0))
+    p0, p1 = M[:, :2] @ [200, 100] + M[:, 2], M[:, :2] @ [200, 400] + M[:, 2]
+    cal = Calibration(p0=tuple(p0), p1=tuple(p1), full_scale=5.0,
+                      image_size=(900, 900))
+    capture_reference(cal, frame)
+    return cal
+
+
+@pytest.mark.parametrize("angle, scale, shift", [
+    (0, 1.0, (60, -40)), (35, 0.8, (-80, 30)), (90, 0.7, (0, 0)),
+    (-120, 1.2, (40, 60)), (180, 0.9, (-30, -50))])
+def test_feature_tracker_follows_balance(angle, scale, shift):
+    cal = feature_cal()
+    tr = FeatureTracker(cal, min_inliers=8)
+    frame, M = moved(make_scale(0.6, tab_half=10), angle, scale, shift)
+    pose = tr.update(frame)
+    if pose is None:                      # first try is near the last pose;
+        tr.last_full_search = -1e9        # then a whole-frame search
+        pose = tr.update(frame)
+    assert pose is not None, tr.status
+    r = read_balance(frame, cal, affine=pose)
+    want_p0 = M[:, :2] @ [200, 100] + M[:, 2]   # zero tick, moved
+    assert np.linalg.norm(r.p0 - want_p0) < 2.0
+    assert r.force == pytest.approx(3.0, abs=0.06)
+
+
+def test_feature_tracker_reports_missing_balance():
+    cal = feature_cal()
+    tr = FeatureTracker(cal)
+    blank = np.full((900, 900, 3), 120, np.uint8)
+    assert tr.update(blank) is None
+    assert tr.pose is None
+
+
+def test_reference_roundtrip(tmp_path):
+    cal = feature_cal()
+    cal.save(str(tmp_path / "c.yaml"))
+    c2 = Calibration.load(str(tmp_path / "c.yaml"))
+    assert c2.reference.shape == cal.reference.shape
+    assert c2.reference_origin == cal.reference_origin
+    assert FeatureTracker(c2).enabled

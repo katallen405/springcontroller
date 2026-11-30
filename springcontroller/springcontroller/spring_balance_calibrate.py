@@ -12,7 +12,8 @@ Interactive calibration for spring_balance_reader. No ROS needed.
 2. Drag a box around the balance face and press ENTER.
 3. The box is shown enlarged: click the ZERO tick, then the FULL-SCALE
    tick, both on the centre line of the slot the pointer moves in.
-4. A live preview shows the reading. With NOTHING hanging on the
+4. A live preview shows the reading and, in yellow, the face outline it
+   tracks: move the balance around to check tracking follows it. With NOTHING hanging on the
    balance, press `z` to tare (the pointer's centre becomes 0, which
    removes any offset between the red tape and the zero tick). Then
    press `s` to save, `r` to redo, `q` to quit without saving.
@@ -36,7 +37,8 @@ import cv2
 import numpy as np
 
 from springcontroller.spring_balance_vision import (
-    Calibration, Tracker, capture_template, read_balance, draw_overlay)
+    Calibration, FeatureTracker, capture_reference, capture_template,
+    read_balance, draw_overlay)
 
 WIN = "spring balance calibration"
 
@@ -132,6 +134,7 @@ def main(argv=None):
                           half_width_px=a.half_width,
                           image_size=(img.shape[1], img.shape[0]))
         capture_template(cal, img)
+        capture_reference(cal, img)
         return cal
 
     # ---- headless ----------------------------------------------------------
@@ -170,7 +173,7 @@ def main(argv=None):
         if clicks is None:
             return
         cal = make_cal(clicks[0], clicks[1], frame)
-        tracker = Tracker(cal)
+        tracker = FeatureTracker(cal)
         recent = deque(maxlen=15)   # raw forces, for a steady tare
         # live preview
         while True:
@@ -180,12 +183,24 @@ def main(argv=None):
                     continue
             else:
                 live = frame
-            off = tracker.update(live)
-            r = read_balance(live, cal, off)
+            pose = tracker.update(live)
+            if pose is None:   # balance not found: show the whole frame
+                disp, _ = fit_to_screen(live)
+                cv2.putText(disp, "balance not found - hold it still",
+                            (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+                            (0, 0, 255), 2)
+                cv2.imshow(WIN, disp)
+                k = cv2.waitKey(30) & 0xFF
+                if k == ord("r"):
+                    break
+                if k == ord("q"):
+                    return
+                continue
+            r = read_balance(live, cal, affine=pose)
             ok_read = r.contrast >= 25.0
             if ok_read:
                 recent.append(r.raw_force)
-            disp = draw_overlay(live, cal, r, ok_read)
+            disp = draw_overlay(live, cal, r, ok_read, pose)
             x0 = int(max(0, min(r.p0[0], r.p1[0]) - 200))
             y0 = int(max(0, min(r.p0[1], r.p1[1]) - 150))
             x1 = int(min(live.shape[1], max(r.p0[0], r.p1[0]) + 200))
@@ -205,7 +220,7 @@ def main(argv=None):
                 print(f"Tared: zero offset {cal.zero_offset:+.3f} {a.units}")
             if k == ord("s"):
                 cal.save(a.out, tpl_path)
-                print(f"Saved {a.out} (template {tpl_path})")
+                print(f"Saved {a.out} (+ template and reference images)")
                 cv2.destroyAllWindows()
                 return
             if k == ord("r"):
