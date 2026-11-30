@@ -53,7 +53,11 @@ UR3E_JOINT_ORDER = [
 def generate_launch_description():
     urdf_path_arg = DeclareLaunchArgument(
         "urdf_path",
-        description="Path to the robot URDF or XACRO file.",
+        default_value="",
+        description=(
+            "Fallback URDF, only used when nothing publishes /robot_description "
+            "(the UR driver does). Empty = /robot_description only."
+        ),
     )
 
     config_arg = DeclareLaunchArgument(
