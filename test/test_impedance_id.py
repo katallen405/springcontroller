@@ -214,6 +214,18 @@ def test_breakaway_force_from_sensor():
     assert r["Fs_measured"] == pytest.approx(Fs, rel=0.15)
 
 
+def test_breakaway_force_from_lagging_balance():
+    """The camera balance (30 Hz, 5-frame median) shows the peak late; the
+    balance window around the onset still finds Fs."""
+    Fs = 1.5
+    t, x, _, f = simulate(2.0, 5.0, Fc=Fs, F=lambda tt: min(tt, 1.6), T=3.0)
+    _, v, _ = derivs(x)
+    tb, fb = _balance_samples(t, f)
+    f_bal = np.interp(t, tb, fb)
+    r = idfit.fit_breakaway(t, v, f_bal, **impedance_id.BALANCE_WINDOW)
+    assert r["Fs_measured"] == pytest.approx(Fs, rel=0.10)
+
+
 # ── Stability (step 2) ────────────────────────────────────────────────────────
 
 def test_stability_settles():
@@ -350,7 +362,16 @@ def test_summary_tables():
 
 # ── End to end: synthetic UR3e bag -> fit -> summary ──────────────────────────
 
-def _write_ur3e_bag(path, segments, spring_states=()):
+def _balance_samples(t, f, hz=30.0, window=5):
+    """What spring_balance_reader publishes for a force f(t): cord tension
+    (>= 0) sampled at `hz`, median of the last `window` frames."""
+    tb = np.arange(t[0], t[-1], 1.0 / hz)
+    raw = np.clip(np.interp(tb, t, f), 0.0, None)
+    med = np.array([np.median(raw[max(0, i - window + 1):i + 1]) for i in range(len(raw))])
+    return tb, med
+
+
+def _write_ur3e_bag(path, segments, spring_states=(), wrench=True, balance=False):
     """
     segments: list of (t_offset, t, x_tangent, f_tangent or None). The tip
     moves along the shoulder-pan tangent: joint 1 = x / r, where r is the
@@ -358,6 +379,8 @@ def _write_ur3e_bag(path, segments, spring_states=()):
     force, expressed in the tool frame.
     spring_states: (time, snapshot dict) pairs written as the
     virtual_spring_node's JSON ~/spring_states.
+    wrench: write the wrist sensor (False: a robot without one, like the Gen2/Gen3).
+    balance: also write the camera spring balance (see _balance_samples).
     """
     rosbag2_py = pytest.importorskip("rosbag2_py")
     from rclpy.serialization import serialize_message
@@ -368,10 +391,13 @@ def _write_ur3e_bag(path, segments, spring_states=()):
     w = rosbag2_py.SequentialWriter()
     w.open(rosbag2_py.StorageOptions(uri=str(path), storage_id="mcap"),
            rosbag2_py.ConverterOptions("", ""))
-    for i, (name, typ) in enumerate([("/joint_states", "sensor_msgs/msg/JointState"),
-                                     (idbag.ROBOTS["ur3e"]["wrench"],
-                                      "geometry_msgs/msg/WrenchStamped"),
-                                     (idbag.SPRING_STATES_TOPIC, "std_msgs/msg/String")]):
+    topics = [("/joint_states", "sensor_msgs/msg/JointState"),
+              (idbag.SPRING_STATES_TOPIC, "std_msgs/msg/String")]
+    if wrench:
+        topics.append((idbag.ROBOTS["ur3e"]["wrench"], "geometry_msgs/msg/WrenchStamped"))
+    if balance:
+        topics.append((idbag.BALANCE_TOPIC, "geometry_msgs/msg/WrenchStamped"))
+    for i, (name, typ) in enumerate(topics):
         try:
             meta = rosbag2_py.TopicMetadata(id=i, name=name, type=typ,
                                             serialization_format="cdr")
@@ -387,6 +413,14 @@ def _write_ur3e_bag(path, segments, spring_states=()):
         w.write(idbag.SPRING_STATES_TOPIC, serialize_message(String(data=json.dumps(snap))),
                 int((t_base + ts) * 1e9))
     for t_off, t, x, f in segments:
+        if balance and f is not None:
+            for tb, fb in zip(*_balance_samples(t, f)):
+                stamp = t_base + t_off + tb
+                ws = WrenchStamped()
+                ws.header.stamp.sec, ws.header.stamp.nanosec = int(stamp), int((stamp % 1) * 1e9)
+                ws.header.frame_id = "spring_balance"
+                ws.wrench.force.z = float(fb)
+                w.write(idbag.BALANCE_TOPIC, serialize_message(ws), int(stamp * 1e9) + 2000)
         for ti, xi, fi in zip(t, x, f if f is not None else [None] * len(t)):
             q = q_home.copy()
             q[0] += xi / r
@@ -397,6 +431,8 @@ def _write_ur3e_bag(path, segments, spring_states=()):
             js.position = q.tolist()
             ns = int(stamp * 1e9)
             w.write("/joint_states", serialize_message(js), ns)
+            if not wrench:
+                continue
             # wrench: tangential force (direction of increasing joint 1) in tool frame
             P, Rm = idbag.make_fk("ur3e")(q[None])
             tang = np.array([-P[0, 1], P[0, 0], 0.0])
@@ -531,7 +567,7 @@ def test_end_to_end_ur3e_bag(tmp_path):
     states = [(tt, spring_on) for tt in np.arange(0.0, 5.0, 0.1)]
     states += [(tt, spring_off) for tt in np.arange(5.0, 21.0, 0.1)]
     bag = tmp_path / "ur3e_test_bag"
-    _write_ur3e_bag(bag, segs, states)
+    _write_ur3e_bag(bag, segs, states, balance=True)
 
     seg_csv = tmp_path / "segments.csv"
     with open(seg_csv, "w", newline="") as fh:
@@ -559,8 +595,10 @@ def test_end_to_end_ur3e_bag(tmp_path):
     assert float(osc["b_robot"]) == pytest.approx(b, rel=0.15)
     assert float(osc["off_axis"]) < 0.1
     for r, Fp in zip(res[1:], forces):
-        assert r["has_wrench"] == "True"
+        assert r["has_wrench"] == "True" and r["force_source"] == "wrench"
         assert abs(float(r["F_measured"])) == pytest.approx(Fp, rel=0.05)
+        # the balance in the same bag, read on its own for the cross-check
+        assert float(r["bal_F"]) == pytest.approx(float(r["F_measured"]), rel=0.08)
     assert len(list((out / "plots").glob("*.png"))) == 4
 
     impedance_id.main(["summary", str(out / "results.csv")])
@@ -573,6 +611,54 @@ def test_end_to_end_ur3e_bag(tmp_path):
     assert float(s["ft_M"]) == pytest.approx(M, rel=0.15)
     assert float(s["ft_b"]) == pytest.approx(b, rel=0.15)
     assert s["osc_vs_ft_M_ok"] == "yes"
+    assert int(s["n_balance"]) == 3 and s["balance_vs_ft_ok"] == "yes"
+
+
+def test_end_to_end_spring_balance_without_wrist_sensor(tmp_path):
+    """A robot with no wrist sensor (Gen2/Gen3 style) and the camera balance
+    in the cord: breakaway and pull forces come from the bag, force_n blank."""
+    pytest.importorskip("rosbag2_py")
+    M, b, Fc = 1.5, 20.0, 1.5
+    forces = (3.0, 4.5, 6.0)
+    segs, off = [], 0.0
+    # breakaway: pull rises 1 N/s, the hand stops just past breaking free
+    tb_, xb_, _, fb_ = simulate(M, b, Fc=Fc, F=lambda tt: min(tt, 1.6), T=3.0, noise=5e-5)
+    segs.append((off, tb_, xb_, fb_))
+    off += 4.0
+    for Fp in forces:
+        tp, xp, _, fp = simulate(M, b, Fc=Fc, F=lambda tt, Fp=Fp: Fp * _ramp(tt, 0.5, 1.1),
+                                 T=4.0, noise=5e-5)
+        segs.append((off, tp, xp, fp))
+        off += 5.0
+    bag = tmp_path / "balance_bag"
+    _write_ur3e_bag(bag, segs, wrench=False, balance=True)
+
+    seg_csv = tmp_path / "segments.csv"
+    with open(seg_csv, "w", newline="") as fh:
+        wr = csv.writer(fh)
+        wr.writerow(impedance_id.SEGMENT_COLUMNS)
+        wr.writerow([bag.name, "ur3e", "", "breakaway", 0.0, 2.9, "", "", "", "", ""])
+        for i in range(3):
+            s0 = 4.0 + 5.0 * i
+            wr.writerow([bag.name, "ur3e", "", "pull", s0, s0 + 3.9, "", "", "", "", ""])
+
+    out = tmp_path / "res"
+    impedance_id.main(["fit", str(seg_csv), "--out", str(out)])
+    with open(out / "results.csv", newline="") as fh:
+        res = list(csv.DictReader(fh))
+    assert all(not r.get("error") for r in res), [r.get("error") for r in res]
+    assert all(r["force_source"] == "balance" and r["has_wrench"] == "False" for r in res)
+    assert not any(r.get("ft_M") for r in res)        # too slow for the force regression
+    assert float(res[0]["Fs_measured"]) == pytest.approx(Fc, rel=0.10)
+    for r, Fp in zip(res[1:], forces):
+        assert abs(float(r["F_measured"])) == pytest.approx(Fp, rel=0.08)
+
+    impedance_id.main(["summary", str(out / "results.csv")])
+    with open(out / "step1_summary.csv", newline="") as fh:
+        (s,) = list(csv.DictReader(fh))
+    assert float(s["Fs_N"]) == pytest.approx(Fc, rel=0.10)
+    assert float(s["b_pull"]) == pytest.approx(b, rel=0.10)
+    assert float(s["Fc_pull"]) == pytest.approx(Fc, abs=0.3)
 
 
 def test_overview_drafts_segments(tmp_path):

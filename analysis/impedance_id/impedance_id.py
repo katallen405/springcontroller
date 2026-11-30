@@ -31,7 +31,8 @@ Required -- overview fills all but `test`:
   start, end   seconds since the bag's first joint state (overview's time axis)
 Only when needed (blank = worked out from the bag):
   force_n  force-gauge reading (N): breakaway peak, or the steady pull force.
-           Needed for breakaway/pull on Gen2/Gen3 (the UR3e measures it).
+           Needed for breakaway/pull on Gen2/Gen3 unless the spring balance
+           was recorded (the UR3e's wrist sensor measures it). Overrides both.
   k_test   test spring stiffness (N/m), oscillation/stability. Blank = read
            from /virtual_spring_node/spring_states when the bag has it.
   d_test   test spring damping (N*s/m). Blank = from spring_states, else 0.
@@ -45,7 +46,7 @@ The tests (see PLAN_steps1-3.md):
   drift        springs off, let go, hands off. Gives initial acceleration
                a0 (F_bias = M*a0 + Fc) and the terminal drift speed.
   breakaway    pull with slowly rising force until it moves. Fs = gauge
-               peak (force_n), or the wrist sensor on the UR3e.
+               peak (force_n), the spring balance, or the UR3e wrist sensor.
   pull         steady pull at one force; several at different forces give
                b (slope) and Fc (intercept) of force vs. speed.
   oscillation  one soft test spring (k_test), displace ~3 cm, release.
@@ -64,6 +65,14 @@ against. The UR3e launch file doesn't record a bag; record at least
   /virtual_spring/joint_torques  /virtual_spring_node/spring_states  /rosout
 Check the wrench's frame_id once (--wrench-frame tool|base, default tool)
 and its sign with a known pull (--wrench-sign).
+
+Spring balance (any robot): an analog balance in the pull cord, read by
+springcontroller's spring_balance_reader (calibrated in N) and recorded as
+  /spring_balance/wrench
+gives the breakaway and pull forces, so force_n can stay blank. It's too
+slow for the ft_* force regression. With the UR3e's wrist sensor in the same
+bag, the balance's readings go in bal_Fs / bal_F and summary checks them
+against the sensor: do that once before relying on it on the Gen2/Gen3.
 
 Usage (springcontroller venv python, workspace sourced):
   python3 analysis/impedance_id/impedance_id.py overview ~/bags/ur3e_p1 --robot ur3e
@@ -87,6 +96,9 @@ import idbag  # noqa: E402
 import idfit  # noqa: E402
 
 TESTS = ("drift", "breakaway", "pull", "oscillation", "stability")
+# Breakaway peak search around the onset for the camera spring balance: its
+# 5-frame median at ~30 Hz shows the peak ~0.1 s late.
+BALANCE_WINDOW = {"pre_s": 0.3, "post_s": 0.2}
 SEGMENT_COLUMNS = ["bag", "robot", "pose", "test", "start", "end", "axis",
                    "force_n", "k_test", "d_test", "notes"]
 
@@ -184,7 +196,8 @@ def cmd_overview(a):
     _write_csv(seg_path, rows, SEGMENT_COLUMNS)
 
     plt = _plt()
-    fig, ax = plt.subplots(5 if "wrench_f" in data else 4, 1, sharex=True,
+    has_bal = "balance_f" in data
+    fig, ax = plt.subplots(4 + ("wrench_f" in data) + has_bal, 1, sharex=True,
                            figsize=(14, 10), constrained_layout=True)
     for k, lab in enumerate("xyz"):
         ax[k].plot(tu, 100 * P[:, k], lw=0.8)
@@ -197,6 +210,9 @@ def cmd_overview(a):
             ax[4].plot(data["wrench_t"], data["wrench_f"][:, k], lw=0.6, label=f"F{lab}")
         ax[4].set_ylabel(f"wrench ({data.get('wrench_frame') or '?'}) N")
         ax[4].legend(loc="upper right", fontsize=7)
+    if has_bal:
+        ax[-1].plot(data["balance_t"], data["balance_f"], lw=0.8, color="C3")
+        ax[-1].set_ylabel("spring balance (N)")
     for i, r in enumerate(rows):
         for axx in ax:
             axx.axvspan(r["start"], r["end"], color="C1", alpha=0.12)
@@ -215,10 +231,12 @@ def cmd_overview(a):
           f"{1 / dt:.0f} Hz, {tu[-1]:.1f} s")
     print(f"wrench: {'yes, frame ' + repr(data.get('wrench_frame')) if 'wrench_f' in data else 'no'}"
           f";  spring torques: {'yes' if 'tau' in data else 'no'}"
-          f";  spring states: {'yes (k_test/d_test read from the bag)' if 'springs' in data else 'no (type k_test/d_test)'}")
+          f";  spring states: {'yes (k_test/d_test read from the bag)' if 'springs' in data else 'no (type k_test/d_test)'}"
+          f";  spring balance: {'yes (breakaway/pull force read from the bag)' if has_bal else 'no'}")
     print(f"{len(rows)} motion bursts -> {seg_path}")
     print(f"plot -> {png}")
-    print("Next: fill in `test` for each row (and force_n for gauge tests), check start/end "
+    gauge = "" if has_bal or "wrench_f" in data else " (and force_n for gauge tests)"
+    print(f"Next: fill in `test` for each row{gauge}, check start/end "
           "against the plot, delete rows that aren't tests, then run `fit`. "
           "See README step 3.")
 
@@ -251,7 +269,7 @@ def segment_signals(data, fk, t0, t1, axis, a):
     x_raw = idfit.project(P, u)
     x, v, acc = idfit.sg_derivs(x_raw, dt, a.sg_window_ms / 1000)
     s = {"t": tu, "dt": dt, "P": P, "u": u, "x": x, "x_raw": x_raw, "v": v, "a": acc,
-         "f": None, "tau": None}
+         "f": None, "f_source": "", "f_bal": None, "tau": None}
 
     if "wrench_f" in data:
         wt, wf = data["wrench_t"], data["wrench_f"]
@@ -264,6 +282,19 @@ def segment_signals(data, fk, t0, t1, axis, a):
             f_axis = f_axis - np.median(f_axis[tare])
             # smooth with the same SG window so force and acceleration line up
             s["f"] = idfit.sg_derivs(f_axis, dt, a.sg_window_ms / 1000)[0]
+            s["f_source"] = "wrench"
+    if "balance_f" in data:
+        bt, bf = data["balance_t"], data["balance_f"]
+        bsel = (bt >= t0 - 0.5) & (bt <= t1 + 0.5)
+        if bsel.sum() >= 4:
+            # Cord tension: a magnitude (a slack cord reads 0, so no tare),
+            # pulling the tip the way it goes. Signed by the direction of the
+            # segment's largest excursion along the axis.
+            tension = np.clip(np.interp(tu, bt[bsel], bf[bsel]), 0.0, None)
+            peak = x[np.argmax(np.abs(x - x[0]))] - x[0]
+            s["f_bal"] = (1.0 if peak >= 0 else -1.0) * tension
+            if s["f"] is None:
+                s["f"], s["f_source"] = s["f_bal"], "balance"
     if "tau" in data:
         tt, tau = data["tau_t"], data["tau"]
         tsel = (tt >= t0 - 0.1) & (tt <= t1 + 0.1)
@@ -281,12 +312,13 @@ def fit_segment(row, s, a):
            "axis_label": idfit.axis_label(s["u"]),
            "off_axis": idfit.off_axis_fraction(s["P"], s["u"]),
            "dt": s["dt"], "excursion_cm": 100 * float(np.ptp(s["x"])),
-           "has_wrench": s["f"] is not None}
+           "has_wrench": s["f_source"] == "wrench", "force_source": s["f_source"]}
     curve = None
     if test == "drift":
         out.update(idfit.fit_drift(s["t"], s["x"], s["v"], a.threshold))
     elif test == "breakaway":
-        out.update(idfit.fit_breakaway(s["t"], s["v"], s["f"], a.threshold))
+        out.update(idfit.fit_breakaway(s["t"], s["v"], s["f"], a.threshold,
+                                       **(BALANCE_WINDOW if s["f_source"] == "balance" else {})))
     elif test == "pull":
         out.update(idfit.fit_pull(s["t"], s["v"], s["f"], a.threshold))
     elif test == "oscillation":
@@ -308,7 +340,18 @@ def fit_segment(row, s, a):
     else:
         raise ValueError(f"unknown test {test!r} (one of {', '.join(TESTS)})")
 
-    if s["f"] is not None:
+    # Wrist sensor and balance both recorded (UR3e): the balance's own
+    # reading, to check it against the sensor (summary's balance check).
+    if s["f_source"] == "wrench" and s["f_bal"] is not None:
+        if test == "breakaway":
+            out["bal_Fs"] = idfit.fit_breakaway(s["t"], s["v"], s["f_bal"], a.threshold,
+                                                **BALANCE_WINDOW)["Fs_measured"]
+        elif test == "pull":
+            out["bal_F"] = idfit.fit_pull(s["t"], s["v"], s["f_bal"], a.threshold)["F_measured"]
+
+    # The full force regression (ft_*) needs the wrist sensor: the camera
+    # balance (~30 Hz, median-filtered, lagging) is too slow for M and b.
+    if s["f_source"] == "wrench":
         # Smoothing smears the release (a step in acceleration) over one SG
         # window; leave that stretch out of the force regression.
         mask = None
@@ -341,8 +384,11 @@ def plot_segment(path: Path, row, s, res, curve):
     ax[1].plot(s["t"], 100 * s["v"], lw=1)
     ax[1].set_ylabel("velocity (cm/s)")
     if s["f"] is not None:
-        ax[2].plot(s["t"], s["f"], lw=1)
+        ax[2].plot(s["t"], s["f"], lw=1, label=s["f_source"])
+        if s["f_source"] == "wrench" and s["f_bal"] is not None:
+            ax[2].plot(s["t"], s["f_bal"], lw=1, label="balance")
         ax[2].set_ylabel("F_ext along axis (N)")
+        ax[2].legend(fontsize=7, loc="best")
     ax[-1].set_xlabel("s")
     for axx in ax:
         axx.grid(alpha=0.3)
@@ -352,8 +398,8 @@ def plot_segment(path: Path, row, s, res, curve):
             "oscillation": ["M", "b_robot", "zeta", "wn", "r2", "model", "decay"],
             "stability": ["stable", "decay_ratio", "f_dominant", "hf_fraction",
                           "tau_hf_fraction"]}[row["test"]]
-    if s["f"] is not None:
-        keys = keys + ["ft_M", "ft_b", "ft_Fc", "ft_r2"]
+    if s["f_source"] == "wrench":
+        keys = keys + ["ft_M", "ft_b", "ft_Fc", "ft_r2", "bal_Fs", "bal_F"]
     txt = textwrap.fill("  ".join(f"{kk}={_fmt(res.get(kk))}" for kk in keys), 110)
     if res.get("warning"):
         txt += f"\n[!] {res['warning']}"
@@ -518,6 +564,8 @@ def _one_line(test, r):
             "stability": ["stable", "decay_ratio", "f_dominant"]}[test]
     if r.get("has_wrench"):
         pick += ["ft_M", "ft_b"]
+    if r.get("force_source") == "balance" and test in ("breakaway", "pull"):
+        pick += ["force_source"]
     s = ", ".join(f"{k}={_fmt(r.get(k))}" for k in pick)
     return s + (f"  [!] {r['warning']}" if r.get("warning") else "")
 
@@ -597,6 +645,13 @@ def summarize(rows: list[dict], tol: float = 0.2, T_override: float | None = Non
         ft_Fb = _med([_float(r.get("ft_F_bias")) for r in g
                       if r["test"] in ("drift", "pull", "breakaway")
                       and np.isfinite(_float(r.get("ft_F_bias")))])
+        # Spring balance vs. wrist sensor, where both were recorded (UR3e):
+        # |balance| / |sensor| for each breakaway peak and steady pull.
+        bal_ratios = [abs(_float(r.get(kb))) / abs(_float(r.get(ks)))
+                      for r in g for kb, ks in (("bal_F", "F_measured"), ("bal_Fs", "Fs_measured"))
+                      if np.isfinite(_float(r.get(kb))) and _float(r.get(ks), 0.0) != 0
+                      and np.isfinite(_float(r.get(ks)))]
+        bal_ratio = _med(bal_ratios)
         M_best = M_osc if np.isfinite(M_osc) else ft_M
         b_best = b_osc if np.isfinite(b_osc) else (line["b"] if np.isfinite(line["b"]) else ft_b)
         Fc_best = line["Fc"] if np.isfinite(line["Fc"]) else ft_Fc
@@ -624,6 +679,8 @@ def summarize(rows: list[dict], tol: float = 0.2, T_override: float | None = Non
             "ft_M": ft_M, "ft_b": ft_b, "ft_Fc": ft_Fc, "ft_F_bias": ft_Fb, "n_ft": len(ft_rows),
             "osc_vs_ft_M_ok": _ratio_ok(M_osc, ft_M, tol),
             "osc_vs_ft_b_ok": _ratio_ok(b_osc, ft_b, tol),
+            "balance_vs_ft": bal_ratio, "n_balance": len(bal_ratios),
+            "balance_vs_ft_ok": _ratio_ok(bal_ratio, 1.0, tol),
         })
 
     # Step 2: robot x axis x D
@@ -678,6 +735,12 @@ def cmd_summary(a):
         _print_table(ft, ["robot", "pose", "axis", "M_osc", "ft_M", "osc_vs_ft_M_ok",
                           "b_osc", "ft_b", "osc_vs_ft_b_ok"],
                      f"Cross-check: oscillation (no sensor) vs wrist F/T, within {a.tol:.0%}?")
+    bal = [r for r in step1 if r["n_balance"]]
+    if bal:
+        _print_table(bal, ["robot", "pose", "axis", "balance_vs_ft", "n_balance",
+                           "balance_vs_ft_ok"],
+                     f"Cross-check: spring balance / wrist F/T (breakaway + pull), "
+                     f"within {a.tol:.0%} of 1?")
     _print_table(step2, ["robot", "axis", "D", "K_stable_max", "K_first_unstable",
                          "K_working_max", "K_passivity_pred", "points"],
                  "STEP 2 -- stable K per D  (points: k tested, * = unstable)")

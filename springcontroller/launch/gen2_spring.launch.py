@@ -240,6 +240,9 @@ def generate_launch_description():
             "/gen2_torque_control/status",
             "/gen2_torque_control/move_status",
             "/gen2_torque_control/firmware_gravity_torque",
+            # Camera spring balance in the pull cord (impedance_id
+            # breakaway/pull force), only when spring_balance.launch.py runs.
+            "/spring_balance/wrench",
             "/rosout",
         ],
         cwd=LaunchConfiguration("rosbag_dir"),

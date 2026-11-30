@@ -23,7 +23,6 @@ Gen2, Gen3 and UR3e.
 Run with the springcontroller venv python, with the workspace sourced.
 
 1. **Record the tests.**
-   - Gen2/Gen3: the normal launch already records the topics needed.
    - How to physically run each test: [Running the tests on the robot](#running-the-tests-on-the-robot).
    - Gen2/Gen3: the normal launch already records the topics needed (on the `trajectory-spring` branch it records every `/virtual_spring_node/*` topic, including `spring_states`).
    - UR3e: record by hand:
@@ -31,14 +30,21 @@ Run with the springcontroller venv python, with the workspace sourced.
      ros2 bag record /joint_states /force_torque_sensor_broadcaster/wrench \
          /virtual_spring/joint_torques /virtual_spring_node/spring_states /rosout
      ```
+   - **Spring balance (optional, any robot):** an analog balance in the pull cord, read by a webcam,
+     records the breakaway and pull forces so you don't have to write them down.
+     - Calibrate once, in newtons: `ros2 run springcontroller spring_balance_calibrate --full-scale <N> --units N`
+     - Start it on the machine that records the bag (same clock): `ros2 launch springcontroller spring_balance.launch.py`
+     - It must be in the same bag as the joint states: the Gen2/Gen3 spring launches record `/spring_balance/wrench` already; on the UR3e add it to the `ros2 bag record` line.
+     - It's too slow (~30 Hz, median-filtered) for the full force fit, so oscillation still gives M and b.
+     - Check it once on the UR3e: with the wrist sensor in the same bag, `summary` compares the two.
    - **End every test with ~1 s hands-off.** On the UR3e this stretch zeros the wrist sensor.
-   - **Write down the gauge reading** after each breakaway or pull test (Gen2/Gen3). It's the only thing the bag can't record.
+   - **Write down the gauge reading** after each breakaway or pull test (Gen2/Gen3, without the spring balance). It's the only thing the bag can't record.
 2. **Overview:** plots the tip motion and drafts a segments CSV, one row per burst of motion.
    ```
    python3 analysis/impedance_id/impedance_id.py overview BAG --robot ur3e --out impedance_results
    ```
    - The plot shades each burst, numbered by its row in the CSV.
-   - It also says whether the bag has `spring_states` (so the spring settings are read for you).
+   - It also says whether the bag has `spring_states` (so the spring settings are read for you) and the spring balance.
 3. **Fill in the CSV.** One row per test. The script reads everything else from the bag.
    - **Every row: set `test`** to `drift`, `breakaway`, `pull`, `oscillation` or `stability`.
    - **Every row: check `start` and `end`** against the plot.
@@ -50,7 +56,7 @@ Run with the springcontroller venv python, with the workspace sourced.
 
      | Column | Fill in when | What to put | If blank |
      |---|---|---|---|
-     | `force_n` | breakaway or pull on **Gen2/Gen3** | the gauge's peak (breakaway) or the steady reading you held (pull), in N | UR3e: read from its wrist sensor. Gen2/Gen3: that row gives no force |
+     | `force_n` | breakaway or pull on **Gen2/Gen3** without the spring balance | the gauge's peak (breakaway) or the steady reading you held (pull), in N | UR3e: read from its wrist sensor. Spring balance in the bag: read from it. Otherwise that row gives no force |
      | `k_test` | oscillation/stability, only if the bag has no `spring_states` | test spring stiffness, N/m | read from the bag |
      | `d_test` | same as `k_test` | test spring damping, N·s/m | read from the bag, else 0 |
      | `pose` | optional | your own name for the pose | grouped by joint angles at the segment's start: P1, P2, … |
@@ -309,11 +315,11 @@ These check the *script*, not a robot. Nothing joins the ROS graph.
 | Pull | three pulls give b within 5% and Fc within 0.2 N; one pull alone refuses to fit a line |
 | Force fit | with the sensor, M, b, Fc, F_bias all come back when the arm moves both ways; one-way motion merges Fc and F_bias instead of guessing; the test spring is removed correctly |
 | Drift | initial acceleration and terminal speed come back; M·a0 + Fc gives F_bias with friction present; a still arm reports "didn't move" |
-| Breakaway | the sensor's force at the moment of slip matches Fs |
+| Breakaway | the sensor's force at the moment of slip matches Fs; so does the camera balance (30 Hz, 5-frame median), searched around the onset |
 | Stability | a decaying swing is stable; a growing one isn't; a 30 Hz buzz in the torques is caught |
 | Kinematics | UR3e tip position at all-zero joints matches UR's published numbers; Gen2/Gen3 URDFs load, and turning the base joint keeps tip height and radius |
 | Summary | grouping, medians, F_bias, K_max per D and the passivity prediction come out right from a hand-made results table; nearby "auto" axes group together |
 | Poses and springs | segments at nearly the same joint angles share a pose (including across the ±π wrap of a continuous joint); typed pose names are kept and never reused; the test spring's K and D are read from `spring_states` (scaled mid-ramp); several springs on, or springs left on during a spring-free test, give a warning instead of a guess |
-| End to end | writes a fake UR3e bag (moving joints, a wrist wrench in the tool frame, spring states), then runs `overview`, `fit` and `summary` exactly as you would, with `pose`, `axis`, `k_test` and `d_test` left blank. Checks the script fills them in from the bag, the numbers come back, and the force-free vs. sensor cross-check says "yes" |
+| End to end | writes a fake UR3e bag (moving joints, a wrist wrench in the tool frame, spring states), then runs `overview`, `fit` and `summary` exactly as you would, with `pose`, `axis`, `k_test` and `d_test` left blank. Checks the script fills them in from the bag, the numbers come back, and the force-free vs. sensor and balance vs. sensor cross-checks say "yes". A second bag with no wrist sensor and only the balance gives Fs, b and Fc with `force_n` blank |
 
 **What they can't tell you:** whether a real arm behaves like the simple model. That's what the check plots, the `r2` values and the UR3e cross-check are for.

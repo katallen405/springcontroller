@@ -64,6 +64,12 @@ ROBOTS = {
 # older bags don't have it, and then k_test/d_test come from the CSV.
 SPRING_STATES_TOPIC = "/virtual_spring_node/spring_states"
 
+# Analog spring balance in the pull cord, read by a webcam
+# (springcontroller's spring_balance_reader): cord tension in N, a scalar in
+# wrench.force.z, stamped at frame capture (~30 Hz, 5-frame median). Gives
+# breakaway/pull forces on robots without a wrist sensor.
+BALANCE_TOPIC = "/spring_balance/wrench"
+
 
 # ── Bag reading ───────────────────────────────────────────────────────────────
 
@@ -87,7 +93,8 @@ def bag_topics(bag: str) -> dict:
 
 def read_bag(bag: str, robot: str, joint_states_topic: str | None = None,
              wrench_topic: str | None = None, torque_topic: str | None = None,
-             spring_states_topic: str | None = SPRING_STATES_TOPIC):
+             spring_states_topic: str | None = SPRING_STATES_TOPIC,
+             balance_topic: str | None = BALANCE_TOPIC):
     """
     Returns a dict:
       t, q            joint-state times (s, from first joint state) and angles,
@@ -95,6 +102,7 @@ def read_bag(bag: str, robot: str, joint_states_topic: str | None = None,
       wrench_t, wrench_f, wrench_frame   (if the wrench topic is in the bag)
       tau_t, tau      commanded spring torques (if recorded)
       springs_t, springs   spring_states snapshots (parsed JSON), if recorded
+      balance_t, balance_f spring-balance cord tension (N, >= 0), if recorded
       topics          every topic in the bag (for error messages)
     """
     import json
@@ -115,7 +123,8 @@ def read_bag(bag: str, robot: str, joint_states_topic: str | None = None,
     if js_topic not in types:
         raise ValueError(f"{bag}: no {js_topic} (topics: {sorted(types)}). "
                          "Pass --joint-states.")
-    wanted = [js_topic] + [tp for tp in (w_topic, torque_topic, spring_states_topic)
+    wanted = [js_topic] + [tp for tp in (w_topic, torque_topic, spring_states_topic,
+                                         balance_topic)
                            if tp and tp in types]
     r.set_filter(rosbag2_py.StorageFilter(topics=wanted))
     cls = {tp: get_message(types[tp]) for tp in wanted}
@@ -134,6 +143,7 @@ def read_bag(bag: str, robot: str, joint_states_topic: str | None = None,
     tau_t, tau = [], []
     tau_names = None
     ss_t, ss = [], []
+    bal_t, bal_f = [], []
     while r.has_next():
         topic, data, t_ns = r.read_next()
         msg = deserialize_message(data, cls[topic])
@@ -154,6 +164,9 @@ def read_bag(bag: str, robot: str, joint_states_topic: str | None = None,
                 continue
             js_t.append(stamp(msg, t_ns))
             js_q.append([msg.position[i] for i in order])
+        elif topic == balance_topic:
+            bal_t.append(stamp(msg, t_ns))
+            bal_f.append(msg.wrench.force.z)
         elif topic == w_topic:
             w_t.append(stamp(msg, t_ns))
             f = msg.wrench.force
@@ -181,6 +194,8 @@ def read_bag(bag: str, robot: str, joint_states_topic: str | None = None,
         out.update(tau_t=np.asarray(tau_t) - t0, tau=np.asarray(tau))
     if ss_t:
         out.update(springs_t=np.asarray(ss_t) - t0, springs=ss)
+    if bal_t:
+        out.update(balance_t=np.asarray(bal_t) - t0, balance_f=np.asarray(bal_f))
     return out
 
 
