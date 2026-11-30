@@ -1,0 +1,21 @@
+# Named test poses for the impedance_id tests (see PROCEDURE.md).
+# Type the name into the segments CSV's `pose` column so the results carry it
+# (blank = auto-grouped P1, P2, ... by joint angles, ~0.15 rad).
+#
+# joint_angles: rad, in joint_names order, as /joint_states reported them
+# (continuous wrist joints keep their wound-up values; the analysis compares
+# them modulo 2*pi).
+# tool0_in_base_link: m, ur3e_tool0 position in ur3e_base_link (tf), for
+# finding the pose again by eye; not used by the analysis.
+
+ur3e:
+  test_pose_1:
+    recorded: 2026-11-30
+    joint_names: [shoulder_pan_joint, shoulder_lift_joint, elbow_joint,
+                  wrist_1_joint, wrist_2_joint, wrist_3_joint]
+    joint_angles: [-1.4330, -1.8534, 2.0664, 4.0170, -1.5315, 14.3528]
+    tool0_in_base_link: [0.169, -0.237, 0.298]
+    notes: >-
+      Tool about 0.29 m out from the base axis and 0.30 m up, elbow well
+      bent (2.07 rad), so away from the full-reach singularity of the
+      saved study-start pose.

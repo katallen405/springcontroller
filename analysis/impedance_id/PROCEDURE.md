@@ -25,7 +25,8 @@ test spring's K and D go into the CSV by hand.
     import (no pinocchio, or `~/.local`'s NumPy 2.2.6 breaking matplotlib).
   - Gen2/Gen3 machine: `source ~/.springcontroller_venv/bin/activate`
 - [ ] E-stop / torque-disable within reach
-- [ ] Arm at the test pose; tape marks under the tip
+- [ ] Arm at the test pose ([test_poses.yaml](test_poses.yaml); type its name in the CSV's `pose`
+  column); tape marks under the tip
 - [ ] Cord loop on the gripper body near the tool point
 
 **Springs**
@@ -137,7 +138,23 @@ record `/spring_balance/wrench`. UR3e: add it to the `ros2 bag record` line (ste
        config:=$(ros2 pkg prefix springcontroller)/share/springcontroller/config/gen3_springs_none.yaml
    ```
    (`gen3_springs_none.yaml` is just `spring_names: [""]`. Nothing in it is Gen3-specific.)
-4. Hand the arm to the springs:
+4. Move to the test pose (poses: [test_poses.yaml](test_poses.yaml)), in position hold, i.e. before
+   this step's switch or after switching back. `test_pose_1`, over 10 s:
+   ```
+   ros2 action send_goal /scaled_joint_trajectory_controller/follow_joint_trajectory \
+       control_msgs/action/FollowJointTrajectory "{trajectory: {
+         joint_names: [ur3e_shoulder_pan_joint, ur3e_shoulder_lift_joint, ur3e_elbow_joint,
+                       ur3e_wrist_1_joint, ur3e_wrist_2_joint, ur3e_wrist_3_joint],
+         points: [{positions: [-1.4330, -1.8534, 2.0664, 4.0170, -1.5315, 14.3528],
+                   time_from_start: {sec: 10}}]}}"
+   ```
+   - No collision check: hand on the E-stop, watch the whole move. The pendant's speed slider
+     scales it.
+   - Wrist 3 goes to that exact angle (14.35 rad, wound ~2 turns). If it's been unwound since,
+     it spins the difference: check `ros2 topic echo --once /joint_states` first.
+   - Needs the pendant in Remote Control and `scaled_joint_trajectory_controller` active.
+
+   Then hand the arm to the springs:
    ```
    ros2 control switch_controllers --activate forward_effort_controller \
        --deactivate scaled_joint_trajectory_controller
