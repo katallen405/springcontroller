@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""
+spring_balance_reader.py
+
+ROS 2 node that reads an analog linear spring balance through a webcam
+and publishes the force it shows. See spring_balance_vision.py for the
+image method; calibrate first with `ros2 run springcontroller
+spring_balance_calibrate` (click the zero tick and the full-scale tick).
+
+Input
+-----
+Either opens a V4L2 camera directly with OpenCV (default, `device`), or,
+if `image_topic` is set, subscribes to sensor_msgs/Image from an existing
+camera driver (e.g. v4l2_camera) so the camera can be shared.
+
+Publications (relative to the node name, default /spring_balance/...)
+------------
+~/force        std_msgs/Float64           force in calibration units (N)
+~/wrench       geometry_msgs/WrenchStamped  same value in wrench.force.z,
+                                          stamped with the frame's capture
+                                          time -- use this when bagging
+~/debug_image  sensor_msgs/Image          annotated crop around the
+                                          balance (only built while
+                                          someone is subscribed)
+
+Frames where the pointer is not found (redness contrast below
+`min_contrast`, e.g. a hand in front of the scale) are dropped rather
+than published, with a throttled warning.
+
+Parameters
+----------
+calibration_file  str    ~/.ros/spring_balance.yaml
+device            str    "0"    (index or /dev/videoN path)
+width, height     int    1920, 1080
+image_topic       str    ""     (non-empty: subscribe instead of capturing)
+min_contrast      float  25.0
+median_window     int    5      (frames; 1 disables smoothing)
+track             bool   true   (template-track the balance if it moves)
+frame_id          str    "spring_balance"
+debug_full_frame  bool   false  (debug image of the whole frame, not a crop)
+"""
+
+import os
+import threading
+from collections import deque
+
+import numpy as np
+import rclpy
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from std_msgs.msg import Float64
+from geometry_msgs.msg import WrenchStamped
+from sensor_msgs.msg import Image
+
+import cv2
+from cv_bridge import CvBridge
+
+from springcontroller.spring_balance_vision import (
+    Calibration, Tracker, read_balance, draw_overlay, template_box)
+
+DEFAULT_CAL = os.path.expanduser("~/.ros/spring_balance.yaml")
+
+
+class SpringBalanceReader(Node):
+
+    def __init__(self):
+        super().__init__("spring_balance")
+        self.declare_parameter("calibration_file", DEFAULT_CAL)
+        self.declare_parameter("device", "0")
+        self.declare_parameter("width", 1920)
+        self.declare_parameter("height", 1080)
+        self.declare_parameter("image_topic", "")
+        self.declare_parameter("min_contrast", 25.0)
+        self.declare_parameter("median_window", 5)
+        self.declare_parameter("track", True)
+        self.declare_parameter("frame_id", "spring_balance")
+        self.declare_parameter("debug_full_frame", False)
+
+        gp = lambda n: self.get_parameter(n).value  # noqa: E731
+        cal_path = gp("calibration_file")
+        if not os.path.exists(cal_path):
+            raise RuntimeError(
+                f"No calibration at {cal_path}. Run: ros2 run springcontroller "
+                "spring_balance_calibrate")
+        self.cal = Calibration.load(cal_path)
+        self.tracker = Tracker(self.cal) if gp("track") else None
+        self.min_contrast = float(gp("min_contrast"))
+        self.window = deque(maxlen=max(1, int(gp("median_window"))))
+        self.frame_id = gp("frame_id")
+        self.debug_full = bool(gp("debug_full_frame"))
+        self.bridge = CvBridge()
+
+        self.pub_force = self.create_publisher(Float64, "~/force", 10)
+        self.pub_wrench = self.create_publisher(WrenchStamped, "~/wrench", 10)
+        self.pub_debug = self.create_publisher(
+            Image, "~/debug_image", qos_profile_sensor_data)
+
+        self.get_logger().info(
+            f"Loaded calibration {cal_path}: 0 at {self.cal.p0}, "
+            f"{self.cal.full_scale} {self.cal.units} at {self.cal.p1}, "
+            f"tracking {'on' if self.tracker and self.tracker.enabled else 'off'}")
+
+        self._stop = threading.Event()
+        topic = gp("image_topic")
+        if topic:
+            self.create_subscription(Image, topic, self._on_image,
+                                     qos_profile_sensor_data)
+            self.get_logger().info(f"Reading frames from {topic}")
+        else:
+            dev = gp("device")
+            dev = int(dev) if str(dev).isdigit() else dev
+            self.cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
+            self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(gp("width")))
+            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(gp("height")))
+            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            if not self.cap.isOpened():
+                raise RuntimeError(f"Could not open camera {dev}")
+            w = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            self.get_logger().info(f"Capturing from camera {dev} at {w}x{h}")
+            self._thread = threading.Thread(target=self._capture_loop,
+                                            daemon=True)
+            self._thread.start()
+
+    # ---- frame sources ------------------------------------------------------
+    def _capture_loop(self):
+        while not self._stop.is_set() and rclpy.ok():
+            ok, frame = self.cap.read()
+            stamp = self.get_clock().now().to_msg()
+            if not ok:
+                self.get_logger().warn("Camera read failed",
+                                       throttle_duration_sec=2.0)
+                continue
+            try:
+                self._process(frame, stamp)
+            except Exception as e:  # context torn down mid-publish on exit
+                if self._stop.is_set() or not rclpy.ok():
+                    return
+                self.get_logger().error(f"Frame processing failed: {e}",
+                                        throttle_duration_sec=2.0)
+
+    def _on_image(self, msg: Image):
+        frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
+        self._process(frame, msg.header.stamp)
+
+    # ---- processing -----------------------------------------------------------
+    def _process(self, frame, stamp):
+        if (self.cal.image_size
+                and tuple(frame.shape[1::-1]) != tuple(self.cal.image_size)):
+            self.get_logger().error(
+                f"Frame size {frame.shape[1::-1]} != calibration size "
+                f"{tuple(self.cal.image_size)}; recalibrate or set "
+                "width/height", throttle_duration_sec=5.0)
+            return
+        offset = self.tracker.update(frame) if self.tracker else (0.0, 0.0)
+        r = read_balance(frame, self.cal, offset)
+        ok = r.contrast >= self.min_contrast
+        if ok:
+            self.window.append(r.force)
+            force = float(np.median(self.window))
+            self.pub_force.publish(Float64(data=force))
+            w = WrenchStamped()
+            w.header.stamp = stamp
+            w.header.frame_id = self.frame_id
+            w.wrench.force.z = force
+            self.pub_wrench.publish(w)
+        else:
+            self.get_logger().warn(
+                f"Pointer not found (contrast {r.contrast:.1f} < "
+                f"{self.min_contrast}); is the scale blocked or moved?",
+                throttle_duration_sec=2.0)
+
+        if self.pub_debug.get_subscription_count() > 0:
+            img = draw_overlay(frame, self.cal, r, ok)
+            if not self.debug_full:
+                x0, y0, x1, y1 = template_box(r.p0, r.p1, img.shape, 120)
+                img = img[y0:y1, x0:x1]
+            msg = self.bridge.cv2_to_imgmsg(np.ascontiguousarray(img), "bgr8")
+            msg.header.stamp = stamp
+            msg.header.frame_id = self.frame_id
+            self.pub_debug.publish(msg)
+
+    def destroy_node(self):
+        self._stop.set()
+        if hasattr(self, "cap"):
+            self._thread.join(timeout=1.0)
+            self.cap.release()
+        super().destroy_node()
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = None
+    try:
+        node = SpringBalanceReader()
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
