@@ -8,6 +8,9 @@ test spring's K and D go into the CSV by hand.
 
 **Bring**
 - [ ] Force gauge (peak-hold + live, hook). Not needed on the UR3e.
+- [ ] Or instead of the gauge: the analog spring balance in the cord, plus a webcam watching it
+  (records the force in the bag, so nothing to write down). Calibrated once, in N:
+  `ros2 run springcontroller spring_balance_calibrate --full-scale <N> --units N`
 - [ ] ~1 m non-stretch cord with a loop
 - [ ] Hook weights 0.5 / 1 / 2 kg
 - [ ] Painter's tape (base x/y/z lines and ±3 cm marks under each test pose)
@@ -15,7 +18,12 @@ test spring's K and D go into the CSV by hand.
 - [ ] Optional: phone on video
 
 **Set up**
-- [ ] Workspace sourced; springcontroller venv active (`source ~/.springcontroller_venv/bin/activate`)
+- [ ] Workspace sourced and `~/.springcontroller_venv` active in every terminal that runs a Python node
+  or the analysis (not needed for the UR driver itself):
+  - UR3e machine (ur3e-hub): `ros_spring` (alias in `~/.bashrc`; activates the venv and puts it on
+    `PYTHONPATH`, which ROS's `/usr/bin/python3` nodes need). Without it, `virtual_spring_node` dies on
+    import (no pinocchio, or `~/.local`'s NumPy 2.2.6 breaking matplotlib).
+  - Gen2/Gen3 machine: `source ~/.springcontroller_venv/bin/activate`
 - [ ] E-stop / torque-disable within reach
 - [ ] Arm at the test pose; tape marks under the tip
 - [ ] Cord loop on the gripper body near the tool point
@@ -38,6 +46,20 @@ test spring's K and D go into the CSV by hand.
           damping:     0.0      # D, N·s/m -> write it down for d_test
           rest_length: 0.0
   ```
+
+## Spring balance (optional, any arm)
+
+On the machine that records the bag (same clock), `ros_spring` first on the UR3e machine:
+```
+ros2 launch springcontroller spring_balance.launch.py
+```
+It has to land in the **same bag** as the joint states. Gen2/Gen3: the spring launches already
+record `/spring_balance/wrench`. UR3e: add it to the `ros2 bag record` line (step 5 below).
+- Watch: no `Pointer not found` warnings while pulling (camera's view of the scale clear);
+  `ros2 topic echo /spring_balance/force` reads ~0 with the cord slack.
+- With it in the bag, skip the gauge notes: breakaway and pull forces are read from it.
+- First use: on the UR3e, with the wrist sensor in the same bag. `summary` prints balance vs.
+  sensor; trust it on the Gen2/Gen3 once that says `yes`.
 
 ## Gen3
 
@@ -64,7 +86,7 @@ test spring's K and D go into the CSV by hand.
 **Watch**
 - `ros2 topic echo /virtual_spring_node/safety_status` reads `SAFE`
 - The `ros2 bag record` output in terminal 2 is running
-- Gauge reading after every breakaway/pull, into the notebook
+- Gauge reading after every breakaway/pull, into the notebook (not with the spring balance)
 
 ## Gen2
 
@@ -87,7 +109,7 @@ test spring's K and D go into the CSV by hand.
 **Watch**
 - `/virtual_spring_node/safety_status` reads `SAFE`
 - The bag recorder is running
-- Gauge reading after every breakaway/pull, into the notebook
+- Gauge reading after every breakaway/pull, into the notebook (not with the spring balance)
 
 ## UR3e
 
@@ -104,7 +126,9 @@ test spring's K and D go into the CSV by hand.
    - Repeated `Socket is read-only when the robot is in local (Teach pendant) control` warnings mean
      the pendant isn't in Remote Control yet. Controllers still load, but the arm won't take commands.
    - The Hand-E is in the model as geometry only (its ros2_control entry is a mock), so no gripper
-     hardware errors are expected.
+     hardware errors are expected. The same launch starts `hande_gripper_node` (`include_gripper:=false`
+     to skip it). Close: `ros2 service call /hande_gripper/gripper_command std_srvs/srv/SetBool "{data: true}"`
+     (`false` opens; the first command after power-up activates the gripper, which moves the jaws).
    - The controllers take a few seconds after startup. Then `ros2 control list_controllers` should
      show `scaled_joint_trajectory_controller` active and `forward_effort_controller` inactive.
 3. Spring controller with no springs (hardware does gravity comp):
@@ -122,7 +146,7 @@ test spring's K and D go into the CSV by hand.
 5. Record by hand (the launch doesn't):
    ```
    ros2 bag record /joint_states /force_torque_sensor_broadcaster/wrench \
-       /virtual_spring/joint_torques /rosout
+       /virtual_spring/joint_torques /rosout   # + /spring_balance/wrench if it's running
    ```
 6. Once per session: hang a weight from the tool and check which way
    `/force_torque_sensor_broadcaster/wrench` reads. That gives the `--wrench-sign`/`--wrench-frame` options.
@@ -161,7 +185,8 @@ within ~0.15 rad. **After each one:** ~1 s hands-off (on the UR3e this also zero
 2. `python3 analysis/impedance_id/impedance_id.py overview BAG --robot gen3|gen2|ur3e --out impedance_results`
    - It will say there's no `spring_states`. Expected on `main`.
 3. Fill in the CSV: `test` on every row; check `start`/`end` against the plot; delete non-test rows;
-   `force_n` for Gen2/Gen3 breakaway/pull; **`k_test` and `d_test` for every oscillation/stability row**.
+   `force_n` for Gen2/Gen3 breakaway/pull (unless the spring balance was recorded);
+   **`k_test` and `d_test` for every oscillation/stability row**.
 4. `python3 analysis/impedance_id/impedance_id.py fit impedance_results/BAG_segments.csv --out impedance_results`
    (UR3e: add `--wrench-sign -1` / `--wrench-frame base` if step 6 above said so). **Look at the plots.**
 5. `python3 analysis/impedance_id/impedance_id.py summary impedance_results/results.csv`
