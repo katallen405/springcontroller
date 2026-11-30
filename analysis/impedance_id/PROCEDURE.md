@@ -148,8 +148,16 @@ record `/spring_balance/wrench`. UR3e: add it to the `ros2 bag record` line (ste
    ros2 bag record /joint_states /force_torque_sensor_broadcaster/wrench \
        /virtual_spring/joint_torques /rosout   # + /spring_balance/wrench if it's running
    ```
-6. Once per session: hang a weight from the tool and check which way
-   `/force_torque_sensor_broadcaster/wrench` reads. That gives the `--wrench-sign`/`--wrench-frame` options.
+6. Once per session, arm still and nothing touching the tool (**no spring balance, cord or weight
+   on the gripper**, or its weight gets zeroed out of every reading): zero the wrist sensor
+   (unzeroed it can read ~20 N with nothing on it). Zero with the tool roughly in the orientation
+   you'll test in, and re-zero now and then in a long session (it drifts with temperature):
+   ```
+   ros2 service call /io_and_status_controller/zero_ftsensor std_srvs/srv/Trigger
+   ```
+   `/force_torque_sensor_broadcaster/wrench` should then read ~0, and a pull should read positive
+   along the direction you pull (frame `ur3e_tool0_controller`). That's the analysis's default
+   (`--wrench-frame tool`, `--wrench-sign 1`), checked 2026-11-30 with the tool pointing down.
 7. Oscillation/stability: restart step 3 with the test-spring YAML, `link_name: "ur3e_tool0"`.
    The spring node loads the driver's `/robot_description`, where the flange is `ur3e_tool0`
    (`robotiq_hande_end` is the fingertip). `tool0_controller` is only in the flat URDF and won't attach.
