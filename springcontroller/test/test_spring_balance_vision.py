@@ -8,7 +8,8 @@ from springcontroller.spring_balance_vision import (
     Calibration, Tracker, capture_template, read_balance, round_sig)
 
 
-def make_scale(pointer_t, shift=(0, 0), tilt_deg=0.0, mirror=False):
+def make_scale(pointer_t, shift=(0, 0), tilt_deg=0.0, mirror=False,
+               tab_half=2):
     """White face, black slot from y=100 (0 N) to y=400 (5 N), red tab."""
     img = np.full((600, 400, 3), 120, np.uint8)
     cv2.rectangle(img, (150, 60), (250, 460), (150, 130, 40), -1)  # teal body
@@ -18,7 +19,8 @@ def make_scale(pointer_t, shift=(0, 0), tilt_deg=0.0, mirror=False):
         y = 100 + 30 * i
         cv2.line(img, (215, y), (228, y), (40, 40, 40), 1)
     py = int(round(100 + 300 * pointer_t))
-    cv2.rectangle(img, (192, py - 2), (208, py + 2), (90, 90, 220), -1)
+    cv2.rectangle(img, (192, py - tab_half), (208, py + tab_half),
+                  (90, 90, 220), -1)
     M = cv2.getRotationMatrix2D((200, 250), tilt_deg, 1.0)
     M[:, 2] += shift
     img = cv2.warpAffine(img, M, (400, 600), borderValue=(120, 120, 120))
@@ -86,3 +88,31 @@ def test_round_sig(x, expected):
     assert round_sig(x, 3) == expected
     assert len(repr(round_sig(x, 3)).replace("-", "").replace(".", "")
                .lstrip("0")) <= 3
+
+
+@pytest.mark.parametrize("t", [0.1, 0.45, 0.8])
+def test_tall_tape_read_at_centre_despite_noise(t):
+    """Red tape ~40 px tall makes a redness plateau; the centroid must
+    sit at its centre and not wander with noise (peak-picking did)."""
+    cal = cal_for(make_scale(0.0))
+    rng = np.random.default_rng(0)
+    forces = []
+    for _ in range(20):
+        img = make_scale(t, tab_half=20).astype(np.int16)
+        img += rng.integers(-12, 13, img.shape, dtype=np.int16)
+        img = np.clip(img, 0, 255).astype(np.uint8)
+        forces.append(read_balance(img, cal).force)
+    assert np.mean(forces) == pytest.approx(5 * t, abs=0.03)
+    assert np.std(forces) < 0.01
+
+
+def test_tare_offsets_reading_and_persists(tmp_path):
+    cal = cal_for(make_scale(0.0))
+    unloaded = make_scale(0.04, tab_half=20)   # tape centre below zero tick
+    cal.zero_offset = read_balance(unloaded, cal).raw_force
+    assert read_balance(unloaded, cal).force == pytest.approx(0.0, abs=1e-9)
+    loaded = make_scale(0.54, tab_half=20)
+    assert read_balance(loaded, cal).force == pytest.approx(2.5, abs=0.03)
+    cal.save(str(tmp_path / "c.yaml"), str(tmp_path / "t.png"))
+    assert Calibration.load(str(tmp_path / "c.yaml")).zero_offset == \
+        pytest.approx(cal.zero_offset)

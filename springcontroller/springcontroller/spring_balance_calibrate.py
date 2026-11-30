@@ -12,12 +12,16 @@ Interactive calibration for spring_balance_reader. No ROS needed.
 2. Drag a box around the balance face and press ENTER.
 3. The box is shown enlarged: click the ZERO tick, then the FULL-SCALE
    tick, both on the centre line of the slot the pointer moves in.
-4. A live preview shows the reading. Press `s` to save, `r` to redo,
-   `q` to quit without saving.
+4. A live preview shows the reading. With NOTHING hanging on the
+   balance, press `z` to tare (the pointer's centre becomes 0, which
+   removes any offset between the red tape and the zero tick). Then
+   press `s` to save, `r` to redo, `q` to quit without saving.
 
 Headless alternative (e.g. over ssh): pass --p0 X,Y --p1 X,Y in full-frame
 pixels, and optionally --image FILE instead of a camera; it then saves
-without opening windows.
+without opening windows. Add --tare to zero on that frame (unloaded).
+You can also tare later while the reader runs:
+    ros2 service call /spring_balance/tare std_srvs/srv/Trigger
 
 The camera must run at the same resolution here and in the reader node
 (both default to 1920x1080); the reader refuses mismatched frames.
@@ -26,8 +30,10 @@ The camera must run at the same resolution here and in the reader node
 import argparse
 import os
 import sys
+from collections import deque
 
 import cv2
+import numpy as np
 
 from springcontroller.spring_balance_vision import (
     Calibration, Tracker, capture_template, read_balance, draw_overlay)
@@ -101,6 +107,8 @@ def main(argv=None):
                     help="strip half-width in px across the slot")
     ap.add_argument("--p0", help="zero tick X,Y (headless)")
     ap.add_argument("--p1", help="full-scale tick X,Y (headless)")
+    ap.add_argument("--tare", action="store_true",
+                    help="headless: zero on this frame (nothing hanging)")
     ap.add_argument("--out", default=os.path.expanduser(
         "~/.ros/spring_balance.yaml"))
     a = ap.parse_args(argv)
@@ -132,9 +140,13 @@ def main(argv=None):
         p1 = [float(v) for v in a.p1.split(",")]
         cal = make_cal(p0, p1, frame)
         r = read_balance(frame, cal)
+        if a.tare:
+            cal.zero_offset = r.raw_force
+            r = read_balance(frame, cal)
         cal.save(a.out, tpl_path)
         print(f"Saved {a.out}. Current reading {r.force:.3f} {a.units} "
-              f"(contrast {r.contrast:.1f})")
+              f"(contrast {r.contrast:.1f}, zero offset "
+              f"{cal.zero_offset:+.3f})")
         return
 
     # ---- interactive -------------------------------------------------------
@@ -159,6 +171,7 @@ def main(argv=None):
             return
         cal = make_cal(clicks[0], clicks[1], frame)
         tracker = Tracker(cal)
+        recent = deque(maxlen=15)   # raw forces, for a steady tare
         # live preview
         while True:
             if cap is not None:
@@ -170,6 +183,8 @@ def main(argv=None):
             off = tracker.update(live)
             r = read_balance(live, cal, off)
             ok_read = r.contrast >= 25.0
+            if ok_read:
+                recent.append(r.raw_force)
             disp = draw_overlay(live, cal, r, ok_read)
             x0 = int(max(0, min(r.p0[0], r.p1[0]) - 200))
             y0 = int(max(0, min(r.p0[1], r.p1[1]) - 150))
@@ -177,10 +192,17 @@ def main(argv=None):
             y1 = int(min(live.shape[0], max(r.p0[1], r.p1[1]) + 150))
             disp, _ = fit_to_screen(
                 cv2.resize(disp[y0:y1, x0:x1], None, fx=2, fy=2), 1200, 900)
-            cv2.putText(disp, "s: save   r: redo   q: quit", (10, 30),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+            cv2.putText(disp, "z: tare (unloaded)  s: save  r: redo  q: quit",
+                        (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+                        (0, 0, 255), 2)
+            cv2.putText(disp, f"zero offset {cal.zero_offset:+.3f} {a.units}",
+                        (10, 62), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
+                        (0, 0, 255), 2)
             cv2.imshow(WIN, disp)
             k = cv2.waitKey(30) & 0xFF
+            if k == ord("z") and recent:
+                cal.zero_offset = float(np.median(recent))
+                print(f"Tared: zero offset {cal.zero_offset:+.3f} {a.units}")
             if k == ord("s"):
                 cal.save(a.out, tpl_path)
                 print(f"Saved {a.out} (template {tpl_path})")

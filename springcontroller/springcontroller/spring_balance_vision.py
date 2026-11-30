@@ -7,7 +7,8 @@ analog spring balance from a camera image. Used by spring_balance_reader
 
 Method
 ------
-The balance's pointer is a small red/orange tab sliding along a slot
+The balance's pointer is a red tab (a strip of red tape on the indicator
+works well) sliding along a slot
 between the zero tick and the full-scale tick. Rather than OCR the
 markings, calibration records two image points -- the zero tick (p0) and
 the full-scale tick (p1) -- and at run time we:
@@ -24,9 +25,16 @@ the full-scale tick (p1) -- and at run time we:
 3. Score each row by "redness" = R - (G + B) / 2, averaging the top few
    pixels across the strip width so a pointer narrower than the strip
    still scores fully. The white face and black slot both score ~0; the
-   pointer scores tens.
-4. Take the peak row, refine to sub-sample with a parabolic fit, and map
-   t to force linearly: F = t * full_scale.
+   pointer scores tens (old tab) to ~200 (red tape).
+4. Locate the pointer as the redness-weighted centroid of the contiguous
+   run of samples above half-height (midway between the background median
+   and the peak) that contains the peak. A tall pointer such as red tape
+   makes a flat plateau, where "the peak" would wander anywhere along it;
+   the centroid is stable and sub-sample. Measured on live frames with
+   ~39 px of tape: 0.018 N std for the peak vs 0.0034 N for the centroid.
+5. Map t to force linearly and subtract the tare:
+   F = t * full_scale - zero_offset. zero_offset absorbs the gap between
+   the pointer's centre and the zero tick, so tare with nothing hanging.
 
 Because only the fraction t along the calibrated segment matters, the
 reading is unaffected by image mirroring, zoom, or the scale being tilted.
@@ -58,6 +66,8 @@ class Calibration:
     # pixel position of its top-left corner when captured.
     template: Optional[np.ndarray] = field(default=None, repr=False)
     template_origin: Optional[Tuple[int, int]] = None
+    # Force reading with nothing hanging (set by tare); subtracted.
+    zero_offset: float = 0.0
 
     # ---- persistence ------------------------------------------------------
     def save(self, path: str, template_path: Optional[str] = None) -> None:
@@ -67,6 +77,7 @@ class Calibration:
             "full_scale": float(self.full_scale),
             "units": self.units,
             "half_width_px": float(self.half_width_px),
+            "zero_offset": float(self.zero_offset),
             "image_size": list(self.image_size) if self.image_size else None,
             "template_origin": (list(self.template_origin)
                                 if self.template_origin else None),
@@ -91,6 +102,7 @@ class Calibration:
             full_scale=float(d.get("full_scale", 5.0)),
             units=d.get("units", "N"),
             half_width_px=float(d.get("half_width_px", 6.0)),
+            zero_offset=float(d.get("zero_offset", 0.0)),
             image_size=tuple(d["image_size"]) if d.get("image_size") else None,
             template=template,
             template_origin=(tuple(d["template_origin"])
@@ -101,8 +113,9 @@ class Calibration:
 def round_sig(x: float, sig: int = 3) -> float:
     """Round x to `sig` significant figures (0, nan and inf pass through).
 
-    The camera resolves roughly 0.03 N per pixel, so more digits than this
-    on the published force would be noise, not information."""
+    The camera resolves roughly 0.01-0.03 N per pixel depending on
+    distance, so more digits than this on the published force would be
+    noise, not information."""
     if sig <= 0 or x == 0 or not np.isfinite(x):
         return float(x)
     return float(f"{x:.{sig}g}")
@@ -175,7 +188,8 @@ class Tracker:
 @dataclass
 class Reading:
     t: float              # fraction along p0 -> p1 (0 = zero tick)
-    force: float          # t * full_scale
+    force: float          # raw_force - zero_offset (tared)
+    raw_force: float      # t * full_scale, before tare
     peak: float           # redness at the pointer (confidence-ish)
     contrast: float       # peak minus median redness along the strip
     p0: np.ndarray        # p0 actually used this frame (after tracking)
@@ -218,18 +232,33 @@ def read_balance(image_bgr: np.ndarray, cal: Calibration,
     p0 = np.asarray(cal.p0, dtype=float) + off
     p1 = np.asarray(cal.p1, dtype=float) + off
     ts, prof = redness_profile(image_bgr, p0, p1, cal.half_width_px)
+    t, peak, contrast = pointer_centroid(ts, prof)
+    raw = t * cal.full_scale
+    return Reading(t=t, force=raw - cal.zero_offset, raw_force=raw,
+                   peak=peak, contrast=contrast, p0=p0, p1=p1)
+
+
+def pointer_centroid(ts: np.ndarray, prof: np.ndarray):
+    """(t, peak, contrast) of the pointer in a redness profile.
+
+    t is the redness-weighted centroid of the contiguous above-half-height
+    run containing the peak, so a wide pointer (a plateau) is located at
+    its centre rather than wherever noise puts the maximum."""
     i = int(np.argmax(prof))
-    t = float(ts[i])
-    # Parabolic sub-sample refinement.
-    if 0 < i < len(prof) - 1:
-        a, b, c = prof[i - 1], prof[i], prof[i + 1]
-        denom = a - 2 * b + c
-        if denom < 0:
-            t += 0.5 * (a - c) / denom * (ts[1] - ts[0])
     peak = float(prof[i])
-    contrast = peak - float(np.median(prof))
-    return Reading(t=t, force=t * cal.full_scale, peak=peak,
-                   contrast=contrast, p0=p0, p1=p1)
+    bg = float(np.median(prof))
+    contrast = peak - bg
+    thr = bg + 0.5 * contrast
+    a = i
+    while a > 0 and prof[a - 1] >= thr:
+        a -= 1
+    b = i
+    while b < len(prof) - 1 and prof[b + 1] >= thr:
+        b += 1
+    w = prof[a:b + 1] - thr
+    if w.sum() <= 0:  # flat profile: no pointer; contrast will say so
+        return float(ts[i]), peak, contrast
+    return float((ts[a:b + 1] * w).sum() / w.sum()), peak, contrast
 
 
 def draw_overlay(image_bgr: np.ndarray, cal: Calibration,

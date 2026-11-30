@@ -23,6 +23,13 @@ Publications (relative to the node name, default /spring_balance/...)
                                           balance (only built while
                                           someone is subscribed)
 
+Services
+--------
+~/tare         std_srvs/Trigger           with nothing hanging on the
+                                          balance: make the current reading
+                                          0 and save that offset to the
+                                          calibration file
+
 Frames where the pointer is not found (redness contrast below
 `min_contrast`, e.g. a hand in front of the scale) are dropped rather
 than published. The log shows one warning when the pointer is lost,
@@ -52,12 +59,14 @@ from collections import deque
 
 import numpy as np
 import rclpy
+import yaml
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import Float64
 from geometry_msgs.msg import WrenchStamped
 from sensor_msgs.msg import Image
+from std_srvs.srv import Trigger
 
 import cv2
 from cv_bridge import CvBridge
@@ -92,6 +101,7 @@ class SpringBalanceReader(Node):
                 f"No calibration at {cal_path}. Run: ros2 run springcontroller "
                 "spring_balance_calibrate")
         self.cal = Calibration.load(cal_path)
+        self.cal_path = cal_path
         self.tracker = Tracker(self.cal) if gp("track") else None
         self.min_contrast = float(gp("min_contrast"))
         self.window = deque(maxlen=max(1, int(gp("median_window"))))
@@ -107,10 +117,12 @@ class SpringBalanceReader(Node):
         self.pub_wrench = self.create_publisher(WrenchStamped, "~/wrench", 10)
         self.pub_debug = self.create_publisher(
             Image, "~/debug_image", qos_profile_sensor_data)
+        self.create_service(Trigger, "~/tare", self._on_tare)
 
         self.get_logger().info(
             f"Loaded calibration {cal_path}: 0 at {self.cal.p0}, "
             f"{self.cal.full_scale} {self.cal.units} at {self.cal.p1}, "
+            f"zero offset {self.cal.zero_offset:+.3f} {self.cal.units}, "
             f"tracking {'on' if self.tracker and self.tracker.enabled else 'off'}")
 
         self._stop = threading.Event()
@@ -182,9 +194,10 @@ class SpringBalanceReader(Node):
                     f"(contrast {r.contrast:.1f})")
                 self._lost_since = None
                 self._lost_frames = 0
-            self.window.append(r.force)
-            force = round_sig(float(np.median(self.window)),
-                              self.sig_figs)
+            self.window.append(r.raw_force)
+            force = round_sig(
+                float(np.median(self.window)) - self.cal.zero_offset,
+                self.sig_figs)
             self.pub_force.publish(Float64(data=force))
             w = WrenchStamped()
             w.header.stamp = stamp
@@ -218,6 +231,29 @@ class SpringBalanceReader(Node):
             msg.header.stamp = stamp
             msg.header.frame_id = self.frame_id
             self.pub_debug.publish(msg)
+
+    def _on_tare(self, request, response):
+        """Zero the reading: offset = current median raw force."""
+        if not self.window or self._lost_since is not None:
+            response.success = False
+            response.message = "pointer not currently found; nothing to tare"
+            return response
+        offset = float(np.median(self.window))
+        self.cal.zero_offset = offset
+        try:
+            with open(self.cal_path) as f:
+                data = yaml.safe_load(f)
+            data["zero_offset"] = offset
+            with open(self.cal_path, "w") as f:
+                yaml.safe_dump(data, f, sort_keys=False)
+            saved = f"saved to {self.cal_path}"
+        except OSError as e:
+            saved = f"NOT saved ({e}); applies until restart"
+        response.success = True
+        response.message = (f"zero offset {offset:+.3f} {self.cal.units}, "
+                            f"{saved}")
+        self.get_logger().info(f"Tared: {response.message}")
+        return response
 
     def destroy_node(self):
         self._stop.set()
