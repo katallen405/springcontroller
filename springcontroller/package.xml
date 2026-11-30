@@ -20,7 +20,10 @@ Virtual spring impedance controller for robot arms. Computes joint torques from 
 <depend>std_srvs</depend>
 <depend>tf2_ros</depend>
 <depend>tf2_geometry_msgs</depend>
+<depend>cv_bridge</depend>
 <exec_depend>python3-numpy</exec_depend>
+<exec_depend>python3-opencv</exec_depend>
+<exec_depend>python3-yaml</exec_depend>
 <exec_depend>python3-pinocchio</exec_depend>
 <exec_depend>coal</exec_depend>
 <exec_depend>audio_capture</exec_depend>
