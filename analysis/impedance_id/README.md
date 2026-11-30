@@ -28,8 +28,14 @@ Run with the springcontroller venv python, with the workspace sourced.
    - UR3e: record by hand:
      ```
      ros2 bag record /joint_states /force_torque_sensor_broadcaster/wrench \
-         /virtual_spring/joint_torques /virtual_spring_node/spring_states /rosout
+         /virtual_spring/joint_torques /virtual_spring_node/spring_states \
+         /impedance_id/label /spring_balance/wrench /rosout
      ```
+   - **Label each test** just before doing it, so `overview` fills in the CSV:
+     `ros2 topic pub --once -w 1 /impedance_id/label std_msgs/msg/String "{data: 'pull 5N +x'}"`
+     (PROCEDURE.md has a one-word `label` shell function for this). First word = the test;
+     `5N`, `K80`, `D2` fill `force_n`, `k_test`, `d_test`. The Gen2/Gen3 spring launches record
+     the topic.
    - **Spring balance (optional, any robot):** an analog balance in the pull cord, read by a webcam,
      records the breakaway and pull forces so you don't have to write them down.
      - Calibrate once, in newtons: `ros2 run springcontroller spring_balance_calibrate --full-scale <N> --units N`
@@ -45,8 +51,11 @@ Run with the springcontroller venv python, with the workspace sourced.
    ```
    - The plot shades each burst, numbered by its row in the CSV.
    - It also says whether the bag has `spring_states` (so the spring settings are read for you) and the spring balance.
+   - With labels in the bag, each burst gets the label sent before (or during) it: `test`, any
+     force/K/D, and the label text in `notes`. Bursts with no new label (moving back to the pose)
+     stay blank. Labels show on the plot as green dashed lines.
 3. **Fill in the CSV.** One row per test. The script reads everything else from the bag.
-   - **Every row: set `test`** to `drift`, `breakaway`, `pull`, `oscillation` or `stability`.
+   - **Every row: set `test`** to `drift`, `breakaway`, `pull`, `oscillation` or `stability` (already set for labeled rows).
    - **Every row: check `start` and `end`** against the plot.
      - `start`: ~1 s before you let go or started pulling. The overview already sets it there.
      - `end`: after the ~1 s hands-off.
@@ -319,6 +328,7 @@ These check the *script*, not a robot. Nothing joins the ROS graph.
 | Stability | a decaying swing is stable; a growing one isn't; a 30 Hz buzz in the torques is caught |
 | Kinematics | UR3e tip position at all-zero joints matches UR's published numbers; Gen2/Gen3 URDFs load, and turning the base joint keeps tip height and radius |
 | Summary | grouping, medians, F_bias, K_max per D and the passivity prediction come out right from a hand-made results table; nearby "auto" axes group together |
+| Labels | `5N`, `K80`, `D2` and the test name come out of a label; each burst gets the label sent before or during it, and moves back to the pose stay blank; `overview` on a labeled bag fills the CSV |
 | Poses and springs | segments at nearly the same joint angles share a pose (including across the ±π wrap of a continuous joint); typed pose names are kept and never reused; the test spring's K and D are read from `spring_states` (scaled mid-ramp); several springs on, or springs left on during a spring-free test, give a warning instead of a guess |
 | End to end | writes a fake UR3e bag (moving joints, a wrist wrench in the tool frame, spring states), then runs `overview`, `fit` and `summary` exactly as you would, with `pose`, `axis`, `k_test` and `d_test` left blank. Checks the script fills them in from the bag, the numbers come back, and the force-free vs. sensor and balance vs. sensor cross-checks say "yes". A second bag with no wrist sensor and only the balance gives Fs, b and Fc with `force_n` blank |
 

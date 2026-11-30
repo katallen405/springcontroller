@@ -371,7 +371,7 @@ def _balance_samples(t, f, hz=30.0, window=5):
     return tb, med
 
 
-def _write_ur3e_bag(path, segments, spring_states=(), wrench=True, balance=False):
+def _write_ur3e_bag(path, segments, spring_states=(), wrench=True, balance=False, labels=()):
     """
     segments: list of (t_offset, t, x_tangent, f_tangent or None). The tip
     moves along the shoulder-pan tangent: joint 1 = x / r, where r is the
@@ -381,6 +381,7 @@ def _write_ur3e_bag(path, segments, spring_states=(), wrench=True, balance=False
     virtual_spring_node's JSON ~/spring_states.
     wrench: write the wrist sensor (False: a robot without one, like the Gen2/Gen3).
     balance: also write the camera spring balance (see _balance_samples).
+    labels: (time, text) pairs written as /impedance_id/label.
     """
     rosbag2_py = pytest.importorskip("rosbag2_py")
     from rclpy.serialization import serialize_message
@@ -397,6 +398,8 @@ def _write_ur3e_bag(path, segments, spring_states=(), wrench=True, balance=False
         topics.append((idbag.ROBOTS["ur3e"]["wrench"], "geometry_msgs/msg/WrenchStamped"))
     if balance:
         topics.append((idbag.BALANCE_TOPIC, "geometry_msgs/msg/WrenchStamped"))
+    if labels:
+        topics.append((idbag.LABEL_TOPIC, "std_msgs/msg/String"))
     for i, (name, typ) in enumerate(topics):
         try:
             meta = rosbag2_py.TopicMetadata(id=i, name=name, type=typ,
@@ -409,6 +412,9 @@ def _write_ur3e_bag(path, segments, spring_states=(), wrench=True, balance=False
     P0, _ = idbag.make_fk("ur3e")(q_home[None])
     r = np.hypot(P0[0, 0], P0[0, 1])
     t_base = 1_700_000_000.0
+    for ts, text in labels:
+        w.write(idbag.LABEL_TOPIC, serialize_message(String(data=text)),
+                int((t_base + ts) * 1e9))
     for ts, snap in spring_states:
         w.write(idbag.SPRING_STATES_TOPIC, serialize_message(String(data=json.dumps(snap))),
                 int((t_base + ts) * 1e9))
@@ -673,3 +679,42 @@ def test_overview_drafts_segments(tmp_path):
     assert len(rows) == 1
     assert float(rows[0]["start"]) < 0.6 < float(rows[0]["end"])
     assert (out / "ur3e_overview_overview.png").exists()
+
+
+# ── Test labels ───────────────────────────────────────────────────────────────
+
+def test_parse_label():
+    assert impedance_id.parse_label("pull 5N +x") == {
+        "notes": "pull 5N +x", "test": "pull", "force_n": "5"}
+    assert impedance_id.parse_label("Breakaway 4.5 N -y") == {
+        "notes": "Breakaway 4.5 N -y", "test": "breakaway", "force_n": "4.5"}
+    assert impedance_id.parse_label("stability K80 D2 run 3") == {
+        "notes": "stability K80 D2 run 3", "test": "stability", "k_test": "80", "d_test": "2"}
+    # not a test name: notes only; "N" inside words doesn't count as newtons
+    assert impedance_id.parse_label("adjust cord, Nothing else") == {
+        "notes": "adjust cord, Nothing else"}
+
+
+def test_label_bursts_skips_unlabeled_moves():
+    wins = [(1.0, 2.0), (3.0, 4.0), (6.0, 7.0), (9.0, 10.0)]
+    # a label before burst 1; burst 2 (the move back) ends before the next
+    # label, so it gets none; two labels before burst 3 (the later wins);
+    # one sent during burst 4 (a hold merged into the move back) still counts
+    got = impedance_id.label_bursts(wins, [0.5, 4.5, 5.5, 9.5],
+                                    ["drift", "old", "pull 3N", "osc"])
+    assert got == ["drift", None, "pull 3N", "osc"]
+
+
+def test_overview_fills_tests_from_labels(tmp_path):
+    pytest.importorskip("rosbag2_py")
+    t, x, _, _ = simulate(1.5, 5.0, 80.0, x0=0.03, hold_until=0.5, T=5.0, noise=5e-5)
+    bag = tmp_path / "ur3e_labels"
+    _write_ur3e_bag(bag, [(0.0, t, x, None), (6.0, t, x, None)],
+                    labels=[(0.2, "oscillation K80 D0"), (6.2, "stability K112 D2")])
+    out = tmp_path / "ov"
+    impedance_id.main(["overview", str(bag), "--robot", "ur3e", "--out", str(out)])
+    with open(out / "ur3e_labels_segments.csv", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert [(r["test"], r["k_test"], r["d_test"], r["notes"]) for r in rows] == [
+        ("oscillation", "80", "0", "oscillation K80 D0"),
+        ("stability", "112", "2", "stability K112 D2")]

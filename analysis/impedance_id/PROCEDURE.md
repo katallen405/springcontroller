@@ -163,7 +163,8 @@ record `/spring_balance/wrench`. UR3e: add it to the `ros2 bag record` line (ste
 5. Record by hand (the launch doesn't):
    ```
    ros2 bag record /joint_states /force_torque_sensor_broadcaster/wrench \
-       /virtual_spring/joint_torques /rosout   # + /spring_balance/wrench if it's running
+       /virtual_spring/joint_torques /impedance_id/label /rosout \
+       /spring_balance/wrench   # harmless if the spring balance isn't running
    ```
 6. Once per session, arm still and nothing touching the tool (**no spring balance, cord or weight
    on the gripper**, or its weight gets zeroed out of every reading): zero the wrist sensor
@@ -185,33 +186,57 @@ record `/spring_balance/wrench`. UR3e: add it to the `ros2 bag record` line (ste
 - The arm doesn't slump when the controllers switch (if it sags, check the pendant payload)
 - No gauge needed. The wrist sensor records force.
 
-## Each test
+## Labeling each test
 
-**Before each one:** move the arm back to the test pose. Poses are grouped by joint angles
-within ~0.15 rad. **After each one:** ~1 s hands-off (on the UR3e this also zeros the wrist sensor).
+Before each test, put a label in the bag so `overview` knows what it was. Define this once per
+terminal (`ros_spring` first on the UR3e machine):
+```
+label() { ros2 topic pub --once -w 1 /impedance_id/label std_msgs/msg/String "{data: '$*'}"; }
+```
+`-w 1` waits until the bag recorder is listening, so it takes a second; run it once the arm is at
+the pose (during the hold before letting go is fine), then start the test.
 
-| Test | Springs | Do | Repeats | Write down |
-|---|---|---|---|---|
-| `drift` | none | hold the tip still 1 s, open your hand away, let it drift 2–4 s, catch it | 3 | — |
-| `breakaway` | none | gauge on peak-hold; cord along a taped axis; raise the pull slowly over ~3 s until it moves; stop | 3 each direction | peak (Gen2/Gen3) |
-| `pull` | none | gauge on live; hold a steady 3, then 5, then 8 N for ~1 s while the tip moves 5–10 cm; let go | 1 per force, both directions if you can | force held (Gen2/Gen3) |
-| `oscillation` | one tip spring, 50–100 N/m, D = 0 | push the tip ~3 cm to the tape mark, hold 1 s, let go cleanly, hands off 3 s | 3 | K, D |
-| `stability` | one tip spring, sweep K ×1.4 per step at a few D | as oscillation with a ~2 cm push | 1 per (K, D); stop a D row at the first buzz or swing that doesn't die out | K, D, stable or not |
+- **First word = the test**: `drift`, `breakaway`, `pull`, `oscillation` or `stability`.
+- **`5N`, `K80`, `D2`** anywhere in it fill `force_n`, `k_test`, `d_test`. Add direction or
+  anything else after; the whole label goes in `notes`.
+- `overview` gives each motion burst the label sent before (or during) it. Bursts with no new
+  label, like moving back to the pose, come out with a blank `test`: delete those rows.
+- A gauge reading you only know afterwards (breakaway peak, the pull force you actually held)
+  can't go in a label sent before the test: put it in the CSV's `force_n`. With the spring
+  balance or the UR3e wrist sensor recorded, skip it.
+
+## Session order
+
+At each test pose, one axis at a time (cord along a taped axis line):
+
+| # | Springs | Label, then do | Repeats |
+|---|---|---|---|
+| 1 | none | `label drift +x`: hold the tip still 1 s, open your hand away, let it drift 2–4 s, catch it | 3 |
+| 2 | none | `label breakaway +x`: gauge on peak-hold; raise the pull slowly over ~3 s until it moves; stop | 3, then 3 with `-x` |
+| 3 | none | `label pull 3N +x`: gauge on live; hold that force steady ~1 s while the tip moves 5–10 cm; let go. Then `pull 5N`, `pull 8N` | 1 per force, both directions if you can |
+| 4 | one tip spring, 50–100 N/m, D = 0 (restart the spring launch with the test-spring YAML) | `label oscillation K80 D0`: push the tip ~3 cm to the tape mark, hold 1 s, let go cleanly, hands off 3 s | 3 |
+| 5 | one tip spring, sweep K ×1.4 per step at a few D | `label stability K80 D0`: as oscillation, ~2 cm push. Next `K112`, `K157`, … | 1 per (K, D); stop a D row at the first buzz or swing that doesn't die out |
+
+**Every test:** start from the test pose; end with ~1 s hands-off (on the UR3e this also zeros the
+wrist sensor). Poses are grouped by joint angles within ~0.15 rad.
 
 **While doing them, watch:**
 - the gauge, not the arm, when holding a pull steady (a slow walk-back works better than arm strength)
 - motion stays a few cm and along one taped axis, cord level with the tip
 - letting go means opening your hand and moving it away, not pushing off
 - any buzz or growing swing: torque off / e-stop, then stop that D row
+- write down anything odd with its label (the label text ends up in `notes`)
 
 ## After the session
 
 1. Stop the bag (Ctrl-C) and note its path.
 2. `python3 analysis/impedance_id/impedance_id.py overview BAG --robot gen3|gen2|ur3e --out impedance_results`
    - It will say there's no `spring_states`. Expected on `main`.
-3. Fill in the CSV: `test` on every row; check `start`/`end` against the plot; delete non-test rows;
-   `force_n` for Gen2/Gen3 breakaway/pull (unless the spring balance was recorded);
-   **`k_test` and `d_test` for every oscillation/stability row**.
+3. Check the CSV: labeled rows already have `test` (and `force_n`/`k_test`/`d_test` from the label).
+   Delete rows with a blank `test` that aren't tests (moves back to the pose); check `start`/`end`
+   against the plot (labels show as green dashed lines); add gauge readings to `force_n` for
+   Gen2/Gen3 breakaway/pull (unless the spring balance was recorded); **every oscillation/stability
+   row needs `k_test` and `d_test`** (from its label, or type them).
 4. `python3 analysis/impedance_id/impedance_id.py fit impedance_results/BAG_segments.csv --out impedance_results`
-   (UR3e: add `--wrench-sign -1` / `--wrench-frame base` if step 6 above said so). **Look at the plots.**
+   (UR3e: the default wrench sign/frame are right, see step 6). **Look at the plots.**
 5. `python3 analysis/impedance_id/impedance_id.py summary impedance_results/results.csv`

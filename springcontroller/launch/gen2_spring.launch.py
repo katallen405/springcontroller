@@ -243,6 +243,8 @@ def generate_launch_description():
             # Camera spring balance in the pull cord (impedance_id
             # breakaway/pull force), only when spring_balance.launch.py runs.
             "/spring_balance/wrench",
+            # Test labels typed during an impedance_id session (see its PROCEDURE.md).
+            "/impedance_id/label",
             "/rosout",
         ],
         cwd=LaunchConfiguration("rosbag_dir"),

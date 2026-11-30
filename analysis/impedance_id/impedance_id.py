@@ -12,6 +12,9 @@ Three commands, in the order you use them:
       Plots tip motion over time and drafts a segments CSV with one row
       per burst of motion it finds. Fill in `test` (and force_n for gauge
       tests), check start/end against the plot, delete non-test rows.
+      Labels published on /impedance_id/label just before each test
+      (std_msgs/String, e.g. "pull 5N +x", "stability K80 D2") pre-fill
+      test / force_n / k_test / d_test / notes for the burst they precede.
 
   fit SEGMENTS.csv [--out DIR]
       Fits every labeled segment. Writes DIR/results.csv and one check
@@ -85,6 +88,7 @@ from __future__ import annotations
 import argparse
 import csv
 import os
+import re
 import sys
 import textwrap
 from pathlib import Path
@@ -172,6 +176,49 @@ def motion_windows(t, speed, threshold, merge_gap_s=1.0, min_len_s=0.2):
     return [(a, b) for a, b in merged if b - a >= min_len_s]
 
 
+_LABEL_FIELDS = (
+    # (CSV column, pattern): a number with its unit/prefix, e.g. "5N", "4.5 N",
+    # "K80", "K 80", "D2". Units are case-sensitive so "n" in a word can't match.
+    ("force_n", re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)\s?N\b")),
+    ("k_test", re.compile(r"\bK\s?(\d+(?:\.\d+)?)\b")),
+    ("d_test", re.compile(r"\bD\s?(\d+(?:\.\d+)?)\b")),
+)
+
+
+def parse_label(text: str) -> dict:
+    """
+    A test label typed during the session, e.g. "pull 5N +x" or
+    "stability K80 D2": the first word is the test (if it's one of TESTS),
+    plus force_n / k_test / d_test when the text gives them. The whole
+    label also goes in notes.
+    """
+    words = text.split()
+    out = {"notes": text.strip()}
+    if words and words[0].lower() in TESTS:
+        out["test"] = words[0].lower()
+    for col, pat in _LABEL_FIELDS:
+        m = pat.search(text)
+        if m:
+            out[col] = m.group(1)
+    return out
+
+
+def label_bursts(wins, labels_t, labels) -> list:
+    """For each motion burst (t_start, t_end), its label or None. A label
+    goes to the burst in progress or next to start when it was published
+    (the first burst ending after it), so one sent during the hold before
+    letting go still counts even if that hold merged into the move back to
+    the pose; the latest wins if several land on one burst. Bursts that
+    ended before any new label (moves back to the pose, bumps) get none."""
+    out = [None] * len(wins)
+    for t, lab in sorted(zip(labels_t, labels), key=lambda p: p[0]):
+        for i, (_, w1) in enumerate(wins):
+            if w1 >= t:
+                out[i] = lab
+                break
+    return out
+
+
 def cmd_overview(a):
     data = idbag.read_bag(a.bag, a.robot, a.joint_states, a.wrench_topic)
     fk = idbag.make_fk(a.robot, a.urdf)
@@ -187,11 +234,17 @@ def cmd_overview(a):
     out.mkdir(parents=True, exist_ok=True)
     name = Path(a.bag).name
     rows = []
-    for w0, w1 in wins:
-        rows.append({"bag": str(Path(a.bag).resolve()), "robot": a.robot, "pose": "",
-                     "test": "", "start": round(max(0.0, w0 - 1.0), 2),
-                     "end": round(min(tu[-1], w1 + 1.5), 2), "axis": "auto",
-                     "force_n": "", "k_test": "", "d_test": "", "notes": ""})
+    has_labels = "labels" in data
+    burst_labels = (label_bursts(wins, data["labels_t"], data["labels"]) if has_labels
+                    else [None] * len(wins))
+    for (w0, w1), lab in zip(wins, burst_labels):
+        row = {"bag": str(Path(a.bag).resolve()), "robot": a.robot, "pose": "",
+               "test": "", "start": round(max(0.0, w0 - 1.0), 2),
+               "end": round(min(tu[-1], w1 + 1.5), 2), "axis": "auto",
+               "force_n": "", "k_test": "", "d_test": "", "notes": ""}
+        if lab is not None:
+            row.update(parse_label(lab))
+        rows.append(row)
     seg_path = out / f"{name}_segments.csv"
     _write_csv(seg_path, rows, SEGMENT_COLUMNS)
 
@@ -217,6 +270,12 @@ def cmd_overview(a):
         for axx in ax:
             axx.axvspan(r["start"], r["end"], color="C1", alpha=0.12)
         ax[0].text(r["start"], ax[0].get_ylim()[1], f" {i + 1}", va="top", fontsize=8)
+    if has_labels:
+        for tl, lab in zip(data["labels_t"], data["labels"]):
+            for axx in ax:
+                axx.axvline(tl, color="C2", lw=0.8, ls="--")
+            ax[3].text(tl, ax[3].get_ylim()[1], f" {lab}", va="top", fontsize=7,
+                       color="C2", rotation=90)
     ax[-1].set_xlabel("seconds since first joint state")
     for axx in ax:
         axx.grid(alpha=0.3)
@@ -234,6 +293,10 @@ def cmd_overview(a):
           f";  spring states: {'yes (k_test/d_test read from the bag)' if 'springs' in data else 'no (type k_test/d_test)'}"
           f";  spring balance: {'yes (breakaway/pull force read from the bag)' if has_bal else 'no'}")
     print(f"{len(rows)} motion bursts -> {seg_path}")
+    if has_labels:
+        n_lab = sum(1 for r in rows if r["test"])
+        print(f"labels: {len(data['labels'])} in the bag; {n_lab} bursts got a test from one. "
+              "Unlabeled bursts (blank test) are usually moves back to the pose: delete them.")
     print(f"plot -> {png}")
     gauge = "" if has_bal or "wrench_f" in data else " (and force_n for gauge tests)"
     print(f"Next: fill in `test` for each row{gauge}, check start/end "
