@@ -1028,7 +1028,7 @@ node.create_subscription(
 
 viz = MeshcatVisualizer(model, collision_model, visual_model)
 # Build the meshcat viewer ourselves rather than passing zmq_url= to
-# initViewer: that kwarg only exists in pinocchio 3.x, and ros_venv has 2.7.
+# initViewer: that kwarg only exists in pinocchio 3.x, and the springcontroller venv has 2.7.
 import meshcat
 viz.initViewer(viewer=meshcat.Visualizer(zmq_url=_args.zmq_url), open=_args.open)
 viz.loadViewerModel()
