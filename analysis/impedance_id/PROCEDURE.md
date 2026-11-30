@@ -95,14 +95,18 @@ test spring's K and D go into the CSV by hand.
 1. **Second person present.**
 2. Pendant: **Remote Control** mode (the launch runs headless, so no External Control program).
    Payload set to the Hand-E so the UR's own gravity comp includes it.
-   Then start the UR driver with the cell model (UR3e + Hand-E, `ur3e_` prefix; robot IP defaults to 130.64.17.95):
+   Then start the UR driver with the cell model (UR3e + Hand-E, `ur3e_` prefix; robot IP defaults to
+   130.64.17.95; this arm's kinematics calibration, `config/my_robot_calibration.yaml`, by default):
    ```
    ros2 launch ceeorobot_description start_robot.launch.py
    ```
+   - The log should say `Calibration checked successfully` and `System successfully started!`.
+   - Repeated `Socket is read-only when the robot is in local (Teach pendant) control` warnings mean
+     the pendant isn't in Remote Control yet. Controllers still load, but the arm won't take commands.
    - The Hand-E is in the model as geometry only (its ros2_control entry is a mock), so no gripper
-     hardware errors are expected. Needs `ceeorobot_description` rebuilt after the 2026-11-30 xacro change.
-   - Check `ros2 control list_controllers` shows `scaled_joint_trajectory_controller` active and
-     `forward_effort_controller` loaded.
+     hardware errors are expected.
+   - The controllers take a few seconds after startup. Then `ros2 control list_controllers` should
+     show `scaled_joint_trajectory_controller` active and `forward_effort_controller` inactive.
 3. Spring controller with no springs (hardware does gravity comp):
    ```
    ros2 launch springcontroller ur3e_spring.launch.py \
