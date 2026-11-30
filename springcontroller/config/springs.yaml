@@ -10,9 +10,14 @@
     springs:
 
       tip_spring:
-        link_name:    "tool0_controller" # must match a frame name in the URDF
+        # Frame and world frame of the driver's /robot_description
+        # (ceeorobot_description start_robot.launch.py: ur3e_ tf_prefix, base
+        # 1.0 m above world on the table), which virtual_spring_node prefers.
+        # Was tool0_controller at z 0.12 in ceeorobot_flat.urdf (base at world
+        # origin) -- that file is only the no-driver fallback now.
+        link_name:    "ur3e_tool0"
         local_point:  [0.0, 0.0, 0.0] # attachment point in link-local frame (m)
-        target:       [0.018, -0.67, 0.12] # target position in world frame (m)
+        target:       [0.018, -0.67, 1.12] # target position in world frame (m)
         stiffness:    300.0            # N/m
         damping:      0.0              # N·s/m
         rest_length:  0.0              # m  (0 = zero-length spring)

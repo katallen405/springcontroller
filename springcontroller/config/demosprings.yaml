@@ -11,19 +11,22 @@
     springs:
 
       tip_spring:
-        link_name:    "tool0" # must match a frame in /robot_description (the UR driver's URDF, which
-                              # virtual_spring_node and armviz both prefer). ceeorobot_flat.urdf names
-                              # this frame tool0_controller instead -- that's only the --urdf fallback.
+        # Frames and world frame of the driver's /robot_description
+        # (ceeorobot_description start_robot.launch.py: ur3e_ tf_prefix, base
+        # 1.0 m above world on the table), which virtual_spring_node and armviz
+        # both prefer. Targets were written with the base at the world origin;
+        # z is +1.0 here.
+        link_name:    "ur3e_tool0"
         local_point:  [0.0, 0.0, 0.0] # attachment point in link-local frame (m)
-        target:       [0.451, 0.105, 0.1] # target position in world frame (m)
+        target:       [0.451, 0.105, 1.1] # target position in world frame (m)
         stiffness:    75.0            # N/m
         damping:      5.0              # N·s/m
         rest_length:  0.0              # m  (0 = zero-length spring)
 
       elbow_spring:
-        link_name:    "elbow_joint" # joint frame; same origin as forearm_link
+        link_name:    "ur3e_elbow_joint" # joint frame; same origin as ur3e_forearm_link
         local_point:  [0.0, 0.0, 0.0] # attachment point in link-local frame (m)
-        target:       [0.226, 0.03, 0.337] # target position in world frame (m)
+        target:       [0.226, 0.03, 1.337] # target position in world frame (m)
         stiffness:    75.0            # N/m
         damping:      5.0              # N·s/m
         rest_length:  0.0              # m  (0 = zero-length spring)

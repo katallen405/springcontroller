@@ -94,6 +94,16 @@ def generate_launch_description():
             {
                 "urdf_path":   LaunchConfiguration("urdf_path"),
                 "config_path": LaunchConfiguration("config"),
+                # The cell's /robot_description (ceeorobot_description)
+                # includes the Hand-E's two prismatic finger joints. Lock
+                # them so the spring model is the 6-DOF arm and doesn't
+                # need finger joint states (which only appear when the
+                # gripper's ros2_control hardware is up). Skipped with a
+                # warning for a URDF without them (ceeorobot_flat.urdf).
+                "locked_joint_names": [
+                    "robotiq_hande_left_finger_joint",
+                    "robotiq_hande_right_finger_joint",
+                ],
             },
             LaunchConfiguration("config"),  # also load as params-file for spring defs
         ],
