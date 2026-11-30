@@ -37,6 +37,7 @@ ROBOTS = {
         "urdf": URDF_DIR / "gen2_robotiq_flat.urdf",
         "tip": "j2s7s300_ee_link",
         "wrench": None,
+        "torque": "/virtual_spring_node/joint_torques",
     },
     "gen3": {
         "joint_states": "/kinova/joint_states_lowlevel",
@@ -44,6 +45,7 @@ ROBOTS = {
         "urdf": URDF_DIR / "gen3_kinova_flat.urdf",
         "tip": "end_effector_link",
         "wrench": None,
+        "torque": "/virtual_spring_node/joint_torques",
     },
     "ur3e": {
         "joint_states": "/joint_states",
@@ -51,10 +53,12 @@ ROBOTS = {
         "urdf": None,        # UR's published DH parameters instead (see ur3e_fk)
         "tip": "tool0",
         "wrench": "/force_torque_sensor_broadcaster/wrench",
+        # ur3e_spring.launch.py remaps the spring node's ~/joint_torques here
+        # (torque_relay's input).
+        "torque": "/virtual_spring/joint_torques",
     },
 }
 
-TORQUE_TOPIC = "/virtual_spring_node/joint_torques"
 # 10 Hz JSON snapshot of every spring (stiffness, damping, enabled, ...).
 # Published by virtual_spring_node on the trajectory-spring branch and later;
 # older bags don't have it, and then k_test/d_test come from the CSV.
@@ -82,7 +86,7 @@ def bag_topics(bag: str) -> dict:
 
 
 def read_bag(bag: str, robot: str, joint_states_topic: str | None = None,
-             wrench_topic: str | None = None, torque_topic: str | None = TORQUE_TOPIC,
+             wrench_topic: str | None = None, torque_topic: str | None = None,
              spring_states_topic: str | None = SPRING_STATES_TOPIC):
     """
     Returns a dict:
@@ -102,6 +106,7 @@ def read_bag(bag: str, robot: str, joint_states_topic: str | None = None,
     R = ROBOTS[robot]
     js_topic = joint_states_topic or R["joint_states"]
     w_topic = wrench_topic if wrench_topic is not None else R["wrench"]
+    torque_topic = torque_topic or R["torque"]
 
     r = rosbag2_py.SequentialReader()
     r.open(rosbag2_py.StorageOptions(uri=str(bag), storage_id=_storage_id(bag)),

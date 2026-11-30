@@ -61,7 +61,7 @@ gets a direct fit of M, b, Fc, F_bias from measured force (columns ft_*).
 That's the reference the force-free oscillation method is checked
 against. The UR3e launch file doesn't record a bag; record at least
   /joint_states  /force_torque_sensor_broadcaster/wrench
-  /virtual_spring_node/joint_torques  /virtual_spring_node/spring_states  /rosout
+  /virtual_spring/joint_torques  /virtual_spring_node/spring_states  /rosout
 Check the wrench's frame_id once (--wrench-frame tool|base, default tool)
 and its sign with a known pull (--wrench-sign).
 

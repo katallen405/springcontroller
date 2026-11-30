@@ -29,7 +29,7 @@ Run with the springcontroller venv python, with the workspace sourced.
    - UR3e: record by hand:
      ```
      ros2 bag record /joint_states /force_torque_sensor_broadcaster/wrench \
-         /virtual_spring_node/joint_torques /virtual_spring_node/spring_states /rosout
+         /virtual_spring/joint_torques /virtual_spring_node/spring_states /rosout
      ```
    - **End every test with ~1 s hands-off.** On the UR3e this stretch zeros the wrist sensor.
    - **Write down the gauge reading** after each breakaway or pull test (Gen2/Gen3). It's the only thing the bag can't record.
@@ -283,7 +283,7 @@ Each test is designed so that only a few of these terms matter, letting the scri
 - **Stability sweep:**
   - Joint states arrive at ~100 Hz, so buzzing above 50 Hz shows up at a wrong (aliased) frequency.
   - It's still caught, because the motion doesn't decay.
-  - Chatter in the commanded spring torques (`/virtual_spring_node/joint_torques`) is checked too.
+  - Chatter in the commanded spring torques (`/virtual_spring_node/joint_torques`; `/virtual_spring/joint_torques` on the UR3e) is checked too.
 - **Passivity prediction:** `K_max = 2(b − |D|)/T` (Colgate & Schenkel) is optimistic: 1-DOF, no delay. The sweep decides.
 
 ## Automated tests (pytest)
