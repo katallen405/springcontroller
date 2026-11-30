@@ -25,7 +25,10 @@ Publications (relative to the node name, default /spring_balance/...)
 
 Frames where the pointer is not found (redness contrast below
 `min_contrast`, e.g. a hand in front of the scale) are dropped rather
-than published, with a throttled warning.
+than published. The log shows one warning when the pointer is lost,
+a reminder every 2 s while it stays lost, and one info message when it
+is found again (gap length and frames dropped). The median window is
+cleared on recovery so pre-gap readings don't bleed into new ones.
 
 Parameters
 ----------
@@ -44,6 +47,7 @@ debug_full_frame  bool   false  (debug image of the whole frame, not a crop)
 
 import os
 import threading
+import time
 from collections import deque
 
 import numpy as np
@@ -95,6 +99,9 @@ class SpringBalanceReader(Node):
         self.frame_id = gp("frame_id")
         self.debug_full = bool(gp("debug_full_frame"))
         self.bridge = CvBridge()
+        self._lost_since = None   # monotonic time the pointer was lost
+        self._lost_frames = 0
+        self._last_lost_warn = 0.0
 
         self.pub_force = self.create_publisher(Float64, "~/force", 10)
         self.pub_wrench = self.create_publisher(WrenchStamped, "~/wrench", 10)
@@ -163,6 +170,18 @@ class SpringBalanceReader(Node):
         r = read_balance(frame, self.cal, offset)
         ok = r.contrast >= self.min_contrast
         if ok:
+            if self._lost_since is not None:
+                # Drop pre-gap readings so the median reflects the balance
+                # as it is now, not as it was before the pointer vanished.
+                self.window.clear()
+                gap = time.monotonic() - self._lost_since
+                self.get_logger().info(
+                    f"Pointer found again after {gap:.1f} s "
+                    f"({self._lost_frames} frames dropped); reading "
+                    f"{round_sig(r.force, self.sig_figs)} {self.cal.units} "
+                    f"(contrast {r.contrast:.1f})")
+                self._lost_since = None
+                self._lost_frames = 0
             self.window.append(r.force)
             force = round_sig(float(np.median(self.window)),
                               self.sig_figs)
@@ -173,10 +192,22 @@ class SpringBalanceReader(Node):
             w.wrench.force.z = force
             self.pub_wrench.publish(w)
         else:
-            self.get_logger().warn(
-                f"Pointer not found (contrast {r.contrast:.1f} < "
-                f"{self.min_contrast}); is the scale blocked or moved?",
-                throttle_duration_sec=2.0)
+            self._lost_frames += 1
+            now = time.monotonic()
+            if self._lost_since is None:
+                self._lost_since = self._last_lost_warn = now
+                self.get_logger().warn(
+                    f"Pointer lost (contrast {r.contrast:.1f} < "
+                    f"{self.min_contrast}); is the scale blocked or moved? "
+                    "Not publishing until it is found again.")
+            elif now - self._last_lost_warn >= 2.0:
+                # Timed by hand rather than throttle_duration_sec, whose
+                # clock starts at its own first call, not at the loss.
+                self._last_lost_warn = now
+                self.get_logger().warn(
+                    f"Pointer still not found after "
+                    f"{now - self._lost_since:.1f} s "
+                    f"(contrast {r.contrast:.1f})")
 
         if self.pub_debug.get_subscription_count() > 0:
             img = draw_overlay(frame, self.cal, r, ok)
