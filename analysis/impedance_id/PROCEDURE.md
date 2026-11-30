@@ -154,6 +154,8 @@ record `/spring_balance/wrench`. UR3e: add it to the `ros2 bag record` line (ste
    - Wrist 3 goes to that exact angle (14.35 rad, wound ~2 turns). If it's been unwound since,
      it spins the difference: check `ros2 topic echo --once /joint_states` first.
    - Needs the pendant in Remote Control and `scaled_joint_trajectory_controller` active.
+     Rejected with `Can't accept new action goals. Controller is not running.` = still in torque mode
+     (`forward_effort_controller` active): switch back to position hold (below), then resend.
 
    Then hand the arm to the springs:
    ```
@@ -205,6 +207,46 @@ the pose (during the hold before letting go is fine), then start the test.
 - A gauge reading you only know afterwards (breakaway peak, the pull force you actually held)
   can't go in a label sent before the test: put it in the CSV's `force_n`. With the spring
   balance or the UR3e wrist sensor recorded, skip it.
+
+## Physical setup: cord and gauge
+
+The gauge (or spring balance) stays in your hand, between your hand and a cord tied to the arm. It
+reads the cord tension, which is the force on the arm, along the cord's line:
+
+```
+ arm ── cord loop around gripper body ──── 0.5–1 m cord ──── [hook | gauge] ── your hand
+```
+
+**Not in the gripper.** Clamped in the gripper, the gauge (~0.3–0.5 kg digital, ~0.1 kg balance)
+becomes part of the arm: it adds to the mass M these tests measure, its weight is an extra bias
+force, and on the UR3e the wrist sensor weighs it. Its display also moves with the arm. The cord
+weighs almost nothing.
+
+**Attaching the cord**
+- Girth hitch (loop through itself) around the **gripper body, just past the flange**, not the
+  fingertips. The analysis measures the flange (UR3e `tool0`, Gen3 `end_effector_link`, Gen2
+  `j2s7s300_ee_link`); pulling 10–15 cm further out also twists the free wrist joints.
+- Small loop at the other end for the gauge's (or balance's) hook.
+- 0.5–1 m long: your hand wandering 5 cm sideways then turns the pull only ~3°.
+
+**Pulling**
+- Cord **level** and right over the taped axis line: a slope adds to or fights gravity.
+- A cord only pulls. For `-x`, stand on the other side, or tie a second cord to the far side of the
+  gripper body. Vertical: pull down from below; up needs the cord over a fixed hook or bar above.
+
+**Drift and oscillation (no force)**
+- Cord **slack**: unhook the gauge and let the cord hang or tuck it so it can't snag or drag.
+- Oscillation: push the tip to the tape mark with your hand on the gripper body, hold 1 s, then open
+  your hand and pull it straight away.
+
+**Analog spring balance**
+- Zero (tare) it held **horizontal**, the way you'll pull: it's calibrated hanging, and lying flat
+  its own spring and hook shift the zero.
+- Camera where it sees the balance through the whole pull (it moves 5–10 cm with your hand).
+- Without the camera you can't catch the breakaway peak by eye: use a digital gauge on peak-hold
+  for breakaway, or do breakaway on the UR3e.
+
+**Digital gauge:** peak-hold for breakaway (reset between tries), live for pulls.
 
 ## Session order
 
