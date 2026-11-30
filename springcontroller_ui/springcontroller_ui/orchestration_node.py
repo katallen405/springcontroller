@@ -73,6 +73,7 @@ from springcontroller_ui_interfaces.srv import (
 )
 
 from springcontroller_ui.study_start_preset import load_preset, save_preset
+from springcontroller_ui.trajectory_mover import TrajectoryMover
 from springcontroller_ui.study_workspace_config import (
     assign_condition_order,
     compute_candidate_center,
@@ -178,12 +179,24 @@ class StudyControlPanelNode(Node):
         self.declare_parameter("ros2_control_effort_controller", "forward_effort_controller")
         self.declare_parameter("ros2_control_position_controller", "scaled_joint_trajectory_controller")
         self.declare_parameter("ros2_control_poll_sec", 0.5)
+        # ros2_control backend only: joint moves (move_to_joint_angles,
+        # study start, candle) as a single-point FollowJointTrajectory goal
+        # on the position controller's action -- see trajectory_mover.py.
+        # "" = no moves. The joint with the furthest to go moves at
+        # move_max_joint_vel (rad/s); no move takes less than
+        # min_move_duration_sec.
+        self.declare_parameter("ros2_control_trajectory_action", "")
+        self.declare_parameter("move_max_joint_vel", 0.3)
+        self.declare_parameter("min_move_duration_sec", 2.0)
         # Straight-to-the-driver services the UI calls itself (not through
         # this node). "" = this robot has none; the UI greys out the button.
         self.declare_parameter("gripper_command_service", "/gen3_torque_control/gripper_command")
         self.declare_parameter("clear_faults_service", "/gen3_torque_control/clear_faults")
         # Trigger that activates (calibrates) the gripper; "" = none needed.
         self.declare_parameter("gripper_activate_service", "")
+        # JSON String status topic shown under the gripper buttons
+        # (hande_gripper_node's ~/state); "" = none.
+        self.declare_parameter("gripper_state_topic", "")
         # True when the gripper only moves with torque control off (Kortex),
         # so the UI drops out of torque control around a gripper command.
         self.declare_parameter("gripper_requires_torque_off", True)
@@ -324,6 +337,7 @@ class StudyControlPanelNode(Node):
         self._gripper_command_service = gp("gripper_command_service")
         self._clear_faults_service = gp("clear_faults_service")
         self._gripper_activate_service = gp("gripper_activate_service")
+        self._gripper_state_topic = gp("gripper_state_topic")
         self._gripper_requires_torque_off = bool(gp("gripper_requires_torque_off"))
         self._zero_torque_sensors_service = gp("zero_torque_sensors_service")
         self._meshcat_url = gp("meshcat_url")
@@ -477,6 +491,22 @@ class StudyControlPanelNode(Node):
         if self._move_to_joint_angles_topic:
             self._move_command_pub = self.create_publisher(
                 Float64MultiArray, self._move_to_joint_angles_topic, 10)
+        # ros2_control moves: the status the bridges publish themselves is
+        # produced here instead, and republished on ~/move_status.
+        self._trajectory_mover: Optional[TrajectoryMover] = None
+        self._move_status_pub = None
+        trajectory_action = gp("ros2_control_trajectory_action")
+        if self._torque_backend == "ros2_control" and trajectory_action:
+            self._move_status_pub = self.create_publisher(String, "~/move_status", 10)
+            self._trajectory_mover = TrajectoryMover(
+                self, cb_group,
+                action_name=trajectory_action,
+                max_joint_vel=float(gp("move_max_joint_vel")),
+                min_duration_sec=float(gp("min_move_duration_sec")),
+                current_joint_state=self._current_joint_state,
+                set_move_status=self._set_move_status,
+                wait_for_future=self._wait_for_future,
+            )
         self._tip_spring_target_pub = self.create_publisher(
             PointStamped, f"{self._spring_target_topic_prefix}/{self._reset_spring_name}", latched_qos)
 
@@ -610,6 +640,23 @@ class StudyControlPanelNode(Node):
     def _move_status_cb(self, msg: String) -> None:
         self._move_status_freshness.update(msg.data, self._now())
 
+    def _set_move_status(self, value: str) -> None:
+        """TrajectoryMover's status callback: cache it like a bridge's
+        move_status and republish it for the UI."""
+        self._move_status_freshness.update(value, self._now())
+        self._move_status_pub.publish(String(data=value))
+
+    def _current_joint_state(self) -> Optional[tuple[list[str], list[float]]]:
+        """(names as the driver publishes them, positions), in joint_names
+        order, from a fresh joint state; None if stale or a joint is missing."""
+        if not self._joint_state_freshness.is_fresh(self._now(), self._joint_state_freshness_sec):
+            return None
+        msg: JointState = self._joint_state_freshness.value
+        indices, missing = resolve_joint_indices(list(msg.name), self._joint_names)
+        if missing or max(indices) >= len(msg.position):
+            return None
+        return [msg.name[i] for i in indices], [float(msg.position[i]) for i in indices]
+
     # ------------------------------------------------------------
     # Robot profile + ros2_control torque status
     # ------------------------------------------------------------
@@ -621,6 +668,11 @@ class StudyControlPanelNode(Node):
             else self._torque_status_topic
         )
         has_torque = ros2_control or bool(self._torque_enable_service)
+        trajectory_moves = self._trajectory_mover is not None
+        move_status_topic = (
+            f"{self.get_fully_qualified_name()}/move_status" if trajectory_moves
+            else self._move_status_topic
+        )
         return {
             "robot": self._robot,
             "robot_label": self._robot_label,
@@ -628,11 +680,12 @@ class StudyControlPanelNode(Node):
             "torque_bridge_name": self._torque_bridge_name,
             "torque_backend": self._torque_backend,
             "torque_status_topic": torque_status_topic,
-            "move_status_topic": self._move_status_topic,
+            "move_status_topic": move_status_topic,
             "joint_states_topic": self._joint_states_topic,
             "joint_names": self._joint_names,
             "gripper_command_service": self._gripper_command_service,
             "gripper_activate_service": self._gripper_activate_service,
+            "gripper_state_topic": self._gripper_state_topic,
             "clear_faults_service": self._clear_faults_service,
             "zero_torque_sensors_service": self._zero_torque_sensors_service,
             "meshcat_url": self._meshcat_url,
@@ -641,8 +694,9 @@ class StudyControlPanelNode(Node):
             "study_data_dir": self._workspace_study_data_dir,
             "features": {
                 "torque": has_torque,
-                "move": bool(self._move_to_joint_angles_topic and self._move_status_topic),
-                "abort_move": bool(self._abort_move_service),
+                "move": trajectory_moves or bool(
+                    self._move_to_joint_angles_topic and self._move_status_topic),
+                "abort_move": trajectory_moves or bool(self._abort_move_service),
                 "gripper": bool(self._gripper_command_service),
                 "gripper_requires_torque_off": self._gripper_requires_torque_off,
                 "clear_faults": bool(self._clear_faults_service),
@@ -709,18 +763,37 @@ class StudyControlPanelNode(Node):
         """Torque on: effort controller in, position controller out
         (STRICT, so a failure leaves both as they were). Off: the reverse."""
         effort, position = self._effort_controller, self._position_controller
+        unavailable = (
+            f"{self._controller_manager}/switch_controller unavailable -- is "
+            f"the {self._robot_label} driver running?"
+        )
+        list_resp = self._call_sync(self._list_controllers_client, ListControllers.Request())
+        if list_resp is None:
+            return False, unavailable
+        states = {c.name: c.state for c in list_resp.controller}
+        for name in (effort, position):
+            if name not in states:
+                return False, f"Controller '{name}' is not loaded in {self._controller_manager}."
+
+        on, off = (effort, position) if torque_on else (position, effort)
+        status = "ENABLED" if torque_on else "DISABLED"
         req = SwitchController.Request()
-        req.activate_controllers = [effort] if torque_on else [position]
-        req.deactivate_controllers = [position] if torque_on else [effort]
+        # Only list what actually has to change: a STRICT switch refuses to
+        # activate an already-active controller (or deactivate an inactive
+        # one), which would make a second "torque off" -- e.g. the soft
+        # e-stop with torque already off -- fail.
+        req.activate_controllers = [on] if states[on] != "active" else []
+        req.deactivate_controllers = [off] if states[off] == "active" else []
+        if not req.activate_controllers and not req.deactivate_controllers:
+            self._torque_status_freshness.update(status, self._now())
+            self._torque_status_pub.publish(String(data=status))
+            return True, f"Torque control already {'enabled' if torque_on else 'disabled'} ({on} active)."
         req.strictness = SwitchController.Request.STRICT
         req.activate_asap = True
         req.timeout.sec = 3  # the default 0 waits forever on a stuck controller
         resp = self._call_sync(self._switch_controller_client, req)
         if resp is None:
-            return False, (
-                f"{self._controller_manager}/switch_controller unavailable -- is "
-                f"the {self._robot_label} driver running?"
-            )
+            return False, unavailable
         if not resp.ok:
             message = getattr(resp, "message", "") or "see the controller_manager log"
             return False, (
@@ -729,15 +802,13 @@ class StudyControlPanelNode(Node):
             )
         # Reflect the switch now rather than up to one poll period later,
         # so _require_torque_disabled and the UI badge don't lag it.
-        status = "ENABLED" if torque_on else "DISABLED"
         self._torque_status_freshness.update(status, self._now())
         self._torque_status_pub.publish(String(data=status))
-        return True, (
-            f"Torque control {'enabled' if torque_on else 'disabled'} "
-            f"({req.activate_controllers[0]} active)."
-        )
+        return True, f"Torque control {'enabled' if torque_on else 'disabled'} ({on} active)."
 
     def _abort_move(self) -> tuple[bool, str]:
+        if self._trajectory_mover is not None:
+            return self._trajectory_mover.abort_move()
         if self._abort_move_client is None:
             return True, "no move to abort on this robot"
         resp = self._call_sync(self._abort_move_client, Trigger.Request(), timeout_sec=2.0)
@@ -765,7 +836,7 @@ class StudyControlPanelNode(Node):
         UI's live move-status display (gen3_torque_control/move_status),
         not this call's return.
         """
-        if self._move_command_pub is None:
+        if self._move_command_pub is None and self._trajectory_mover is None:
             return False, (
                 f"The {self._robot_label} has no move-to-joint-angles interface "
                 "configured in this panel."
@@ -794,13 +865,18 @@ class StudyControlPanelNode(Node):
             )
 
         issue_time = self._now()
-        self._move_command_pub.publish(Float64MultiArray(data=[float(a) for a in angles]))
+        if self._trajectory_mover is not None:
+            err = self._trajectory_mover.start_move([float(a) for a in angles])
+            if err is not None:
+                return False, f"{err} NOT moving.{danger_note}"
+        else:
+            self._move_command_pub.publish(Float64MultiArray(data=[float(a) for a in angles]))
 
         # Busy-wait only for a move_status update newer than issue_time --
         # any status at all, "MOVING" included, just confirms
-        # gen3_torque_node actually received and started the command.
-        # Bounded by move_confirm_timeout_sec (a few seconds), not the
-        # move's own duration.
+        # gen3_torque_node (or the trajectory controller) actually received
+        # and started the command. Bounded by move_confirm_timeout_sec (a
+        # few seconds), not the move's own duration.
         deadline = time.monotonic() + self._move_confirm_timeout_sec
         while time.monotonic() < deadline:
             stamp = self._move_status_freshness.stamp()
@@ -809,7 +885,7 @@ class StudyControlPanelNode(Node):
             time.sleep(0.02)
         else:
             return False, (
-                f"No {self._move_status_topic} update after publishing -- is "
+                f"No move status update after sending the move -- is "
                 f"{self._torque_bridge_name} running?{danger_note}"
             )
 
@@ -918,7 +994,7 @@ class StudyControlPanelNode(Node):
         now = self._now()
         if not self._torque_status_freshness.is_fresh(now, self._joint_state_freshness_sec):
             return (
-                f"No recent {self._torque_status_topic} -- cannot confirm torque "
+                "No recent torque status -- cannot confirm torque "
                 f"control is off. Is {self._torque_bridge_name} running?"
             )
         if self._torque_status_freshness.value == "ENABLED":

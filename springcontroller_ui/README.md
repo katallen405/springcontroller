@@ -242,7 +242,7 @@ drive any robot behavior.
 ```bash
 ros2 launch springcontroller_ui study_control_panel.launch.py robot:=gen3   # default
 ros2 launch springcontroller_ui study_control_panel.launch.py robot:=gen2
-ros2 launch springcontroller_ui study_control_panel.launch.py robot:=ur3e
+ros2 launch springcontroller_ui study_control_panel.launch.py robot:=ur3e include_gripper:=true
 ```
 
 Starts rosbridge, `study_control_panel_node`, and the static UI server
@@ -251,6 +251,12 @@ robot's driver or its spring launch file (`gen3_spring.launch.py`,
 `gen2_spring.launch.py`, `ur3e_spring.launch.py`) -- those still need to be
 launched separately before torque control or the workspace calibration flow
 will do anything.
+
+`include_gripper:=true` also starts `springcontroller`'s `hande_gripper_node`
+(UR3e Hand-E). `localhost_only` (default `auto`) sets `ROS_LOCALHOST_ONLY=1`
+for Gen3/Gen2, whose launches do the same, and leaves it off for the UR3e,
+whose driver and `ur3e_spring.launch.py` aren't localhost-only -- DDS won't
+connect the two kinds.
 
 ### Robots
 
@@ -265,17 +271,25 @@ with a line saying so.
 | | Gen3 | Gen2 | UR3e |
 |---|---|---|---|
 | Torque on/off | `gen3_torque_control/enable` | `gen2_torque_control/enable` | controller switch (below) |
-| Move to joint angles / study start | yes | yes | not yet |
-| Gripper | yes (drops torque around it) | `gen2_torque_control/gripper_command` + Activate button | `hande_gripper/gripper_command` + Activate button |
+| Move to joint angles / study start | yes | yes | trajectory controller (below) |
+| Gripper | yes (drops torque around it) | `gen2_torque_control/gripper_command` + Activate button | `hande_gripper/gripper_command` + Activate button + status line |
 | Clear faults | yes | yes | no |
 | Workspace calibration values | calibrated | **placeholders** | **placeholders** |
 
 - **UR3e torque on/off** goes through `controller_manager/switch_controller`
   (STRICT): on activates `forward_effort_controller` and deactivates
   `scaled_joint_trajectory_controller`; off is the reverse, so the trajectory
-  controller holds the arm. The node polls `list_controllers` and republishes
+  controller holds the arm. Only controllers that actually have to change are
+  listed (STRICT refuses re-activating an active one), so torque off with
+  torque already off succeeds. The node polls `list_controllers` and republishes
   `ENABLED`/`DISABLED` on `~/torque_status`. The soft e-stop button switches
   torque off the same way -- it is not the pendant's E-stop.
+- **UR3e moves** (joint angles, study start) are one
+  `FollowJointTrajectory` goal on `scaled_joint_trajectory_controller`, after
+  the same torque-off and collision checks as the Kinova arms. The joint with
+  the furthest to go moves at `move_max_joint_vel` (0.3 rad/s), and no move is
+  shorter than `min_move_duration_sec`; status is republished on `~/move_status`, and
+  the soft e-stop cancels the goal. See `trajectory_mover.py`.
 - **Joint names** match exactly or by suffix, so the UR driver's `tf_prefix`
   (`ur3e_elbow_joint`) matches `elbow_joint`.
 - **FK model**: like `virtual_spring_node`, the node prefers
@@ -295,4 +309,5 @@ colcon test --packages-select springcontroller_ui
 math directly (no rclpy needed); the other `test/test_*.py` files cover
 `orchestration_node.py`'s interlocks, FK helper, move-to-joint-angles
 gating, and tip-spring retargeting. `test/test_robot_profiles.py` starts the
-node from each robot config and covers the UR3e controller switch.
+node from each robot config and covers the UR3e controller switch and
+moves; `test/test_trajectory_mover.py` covers the trajectory goal itself.

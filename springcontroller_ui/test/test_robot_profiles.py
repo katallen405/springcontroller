@@ -1,8 +1,8 @@
 """
 The per-robot configs (config/study_control_panel*.yaml): each one starts
 the node and publishes a profile the UI can wire itself from, the UR3e's
-ros2_control torque switch sends the right controller lists, and robots
-without a move interface refuse moves instead of publishing them. Same
+ros2_control torque switch sends the right controller lists, and its
+moves go through the trajectory controller with the same interlocks. Same
 approach as test_orchestration_interlocks.py: _call_sync is monkeypatched,
 no ROS graph or hardware.
 """
@@ -14,11 +14,14 @@ import rclpy
 import yaml
 from rclpy.parameter import Parameter
 from std_srvs.srv import Trigger
-from controller_manager_msgs.srv import SwitchController
+from controller_manager_msgs.msg import ControllerState
+from controller_manager_msgs.srv import ListControllers, SwitchController
+from sensor_msgs.msg import JointState
 
 from springcontroller_ui.orchestration_node import (
     StudyControlPanelNode, resolve_joint_indices,
 )
+from springcontroller_interfaces.srv import CheckCollisionAtAngles
 from springcontroller_ui_interfaces.srv import MoveToJointAngles
 
 PKG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -85,7 +88,6 @@ def test_profile_matches_config(any_robot_node):
 def test_ur3e_profile_points_at_its_own_torque_status(ur3e):
     p = ur3e._robot_profile()
     assert p["torque_status_topic"] == "/study_control_panel_node/torque_status"
-    assert p["features"]["move"] is False
     assert p["features"]["clear_faults"] is False
     assert p["features"]["gripper"] is True
     assert p["features"]["gripper_requires_torque_off"] is False
@@ -124,42 +126,75 @@ def test_resolve_joint_indices_reports_missing_and_ambiguous():
 # UR3e torque on/off = controller switch
 # ---------------------------------------------------------------------
 
-def _capture_switch(node, ok=True, message=""):
+EFFORT = "forward_effort_controller"
+POSITION = "scaled_joint_trajectory_controller"
+TORQUE_OFF = {EFFORT: "inactive", POSITION: "active"}
+TORQUE_ON = {EFFORT: "active", POSITION: "inactive"}
+
+
+def _capture_switch(node, states=TORQUE_OFF, ok=True, message=""):
+    """list_controllers answers with `states`; switch requests are recorded."""
     calls = []
 
     def fake(client, req, timeout_sec=None):
+        if isinstance(req, ListControllers.Request):
+            return ListControllers.Response(controller=[
+                ControllerState(name=n, state=s) for n, s in states.items()])
         calls.append(req)
-        return SwitchController.Response(ok=ok, message=message)
+        resp = SwitchController.Response(ok=ok)
+        if hasattr(resp, "message"):  # Jazzy+; Humble's response has only ok
+            resp.message = message
+        return resp
 
     node._call_sync = fake
     return calls
 
 
 def test_ur3e_torque_on_activates_effort_controller(ur3e):
-    calls = _capture_switch(ur3e)
+    calls = _capture_switch(ur3e, TORQUE_OFF)
     ok, msg = ur3e._set_torque(True)
     assert ok, msg
     (req,) = calls
-    assert list(req.activate_controllers) == ["forward_effort_controller"]
-    assert list(req.deactivate_controllers) == ["scaled_joint_trajectory_controller"]
+    assert list(req.activate_controllers) == [EFFORT]
+    assert list(req.deactivate_controllers) == [POSITION]
     assert req.strictness == SwitchController.Request.STRICT
     assert ur3e._torque_status_freshness.value == "ENABLED"
 
 
 def test_ur3e_torque_off_restores_trajectory_controller(ur3e):
-    calls = _capture_switch(ur3e)
+    calls = _capture_switch(ur3e, TORQUE_ON)
     ok, _ = ur3e._set_torque(False)
     assert ok
-    assert list(calls[0].activate_controllers) == ["scaled_joint_trajectory_controller"]
-    assert list(calls[0].deactivate_controllers) == ["forward_effort_controller"]
+    assert list(calls[0].activate_controllers) == [POSITION]
+    assert list(calls[0].deactivate_controllers) == [EFFORT]
     assert ur3e._torque_status_freshness.value == "DISABLED"
 
 
+def test_ur3e_already_in_requested_state_skips_switch(ur3e):
+    # A STRICT switch would refuse re-activating an active controller.
+    calls = _capture_switch(ur3e, TORQUE_OFF)
+    ok, msg = ur3e._set_torque(False)
+    assert ok and "already" in msg
+    assert calls == []
+    assert ur3e._torque_status_freshness.value == "DISABLED"
+
+
+def test_ur3e_switch_lists_only_controllers_that_change(ur3e):
+    # Both inactive (e.g. after a protective stop): nothing to deactivate.
+    calls = _capture_switch(ur3e, {EFFORT: "inactive", POSITION: "inactive"})
+    ok, _ = ur3e._set_torque(True)
+    assert ok
+    assert list(calls[0].activate_controllers) == [EFFORT]
+    assert list(calls[0].deactivate_controllers) == []
+
+
 def test_ur3e_refused_switch_reports_and_keeps_status(ur3e):
-    _capture_switch(ur3e, ok=False, message="interface claimed")
+    _capture_switch(ur3e, TORQUE_OFF, ok=False, message="interface claimed")
     ok, msg = ur3e._set_torque(True)
     assert not ok
-    assert "interface claimed" in msg
+    assert "refused" in msg
+    if hasattr(SwitchController.Response(), "message"):
+        assert "interface claimed" in msg
     assert ur3e._torque_status_freshness.value is None
 
 
@@ -170,20 +205,90 @@ def test_ur3e_unreachable_controller_manager(ur3e):
     assert "/controller_manager/switch_controller unavailable" in msg
 
 
+def test_ur3e_controller_not_loaded(ur3e):
+    calls = _capture_switch(ur3e, {POSITION: "active"})
+    ok, msg = ur3e._set_torque(True)
+    assert not ok
+    assert EFFORT in msg
+    assert calls == []
+
+
 def test_ur3e_soft_estop_switches_torque_off_without_a_move_to_abort(ur3e):
-    calls = _capture_switch(ur3e)
+    calls = _capture_switch(ur3e, TORQUE_ON)
     resp = ur3e._soft_estop_cb(Trigger.Request(), Trigger.Response())
     assert resp.success, resp.message
-    assert list(calls[0].deactivate_controllers) == ["forward_effort_controller"]
+    assert list(calls[0].deactivate_controllers) == [EFFORT]
 
 
-def test_ur3e_move_refused_without_publishing(ur3e):
+def test_ur3e_soft_estop_with_torque_already_off_succeeds(ur3e):
+    calls = _capture_switch(ur3e, TORQUE_OFF)
+    resp = ur3e._soft_estop_cb(Trigger.Request(), Trigger.Response())
+    assert resp.success, resp.message
+    assert calls == []
+
+
+# ---------------------------------------------------------------------
+# UR3e moves = FollowJointTrajectory goal (see test_trajectory_mover.py
+# for the goal itself)
+# ---------------------------------------------------------------------
+
+def test_ur3e_profile_offers_trajectory_moves(ur3e):
+    p = ur3e._robot_profile()
+    assert p["features"]["move"] is True
+    assert p["features"]["abort_move"] is True
+    assert p["move_status_topic"] == "/study_control_panel_node/move_status"
+    assert p["gripper_state_topic"] == "/hande_gripper/state"
+
+
+def _collision_free(node):
+    node._call_sync = lambda client, req, timeout_sec=None: CheckCollisionAtAngles.Response(
+        in_collision=False, in_danger=False)
+
+
+def test_ur3e_move_sends_trajectory_and_confirms_on_moving(ur3e):
     ur3e._torque_status_freshness.update("DISABLED", ur3e._now())
-    ur3e._call_sync = lambda *a, **k: pytest.fail("no collision check or move expected")
+    _collision_free(ur3e)
+    sent = []
+
+    def start_move(angles):
+        sent.append(angles)
+        ur3e._set_move_status("MOVING")  # as the goal-accepted callback would
+        return None
+
+    ur3e._trajectory_mover.start_move = start_move
+    req = MoveToJointAngles.Request(joint_angles_rad=[0.1] * 6)
+    resp = ur3e._move_to_joint_angles_cb(req, MoveToJointAngles.Response())
+    assert resp.success, resp.message
+    assert sent == [[pytest.approx(0.1)] * 6]
+
+
+def test_ur3e_move_error_reported_without_waiting(ur3e):
+    ur3e._torque_status_freshness.update("DISABLED", ur3e._now())
+    _collision_free(ur3e)
+    ur3e._trajectory_mover.start_move = lambda angles: "action unavailable"
     req = MoveToJointAngles.Request(joint_angles_rad=[0.0] * 6)
     resp = ur3e._move_to_joint_angles_cb(req, MoveToJointAngles.Response())
     assert not resp.success
-    assert "no move-to-joint-angles interface" in resp.message
+    assert "action unavailable" in resp.message and "NOT moving" in resp.message
+
+
+def test_ur3e_move_refused_with_torque_on(ur3e):
+    ur3e._torque_status_freshness.update("ENABLED", ur3e._now())
+    ur3e._trajectory_mover.start_move = lambda angles: pytest.fail("no move expected")
+    req = MoveToJointAngles.Request(joint_angles_rad=[0.0] * 6)
+    resp = ur3e._move_to_joint_angles_cb(req, MoveToJointAngles.Response())
+    assert not resp.success
+    assert "Turn it off" in resp.message
+
+
+def test_ur3e_current_joint_state_uses_driver_names(ur3e):
+    msg = JointState(
+        name=["ur3e_" + n for n in ur3e._joint_names][::-1],
+        position=[float(i) for i in range(6)])
+    ur3e._joint_state_freshness.update(msg, ur3e._now())
+    names, positions = ur3e._current_joint_state()
+    assert names == ["ur3e_" + n for n in ur3e._joint_names]
+    assert positions == [5.0, 4.0, 3.0, 2.0, 1.0, 0.0]
 
 
 # ---------------------------------------------------------------------

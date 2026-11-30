@@ -256,6 +256,7 @@ iframe.meshcat { width: 100%; height: min(85vh, 900px); border: 1px solid #ddd; 
             <button class="action off" id="btn-gripper-activate" onclick="gripperActivate()">Activate gripper</button>
           </div>
         </div>
+        <p class="status-line hidden" id="gripper-state-line">gripper: <span class="val unknown" id="gripper-state">unknown</span></p>
         <div class="msg-box hidden" id="gripper-msg" role="status" aria-live="polite"></div>
       </details>
 
@@ -889,6 +890,27 @@ function gripperActivate() {
   callService(svcGripperActivate, {},
     function(resp) { showMsg('gripper-msg', resp.success, resp.message || (resp.success ? 'Activating.' : 'Failed.')); },
     function(err) { showMsg('gripper-msg', false, 'Gripper activate failed: ' + err); });
+}
+
+// The profile's gripper_state_topic (hande_gripper_node's ~/state JSON:
+// connected, active, position 0-255 with 0 = open, object, fault 0 = none).
+function handleGripperState(msg) {
+  let st;
+  try { st = JSON.parse(msg.data); } catch (e) { return; }
+  const el = document.getElementById('gripper-state');
+  if (!st.connected) {
+    el.textContent = 'not connected';
+    el.className = 'val inactive';
+  } else if (st.fault) {
+    el.textContent = 'FAULT ' + st.fault;
+    el.className = 'val inactive';
+  } else if (!st.active) {
+    el.textContent = 'connected, not activated';
+    el.className = 'val unknown';
+  } else {
+    el.textContent = 'active, position ' + st.position + '/255' + (st.object ? ', ' + st.object : '');
+    el.className = 'val active';
+  }
 }
 
 function sendGripperCommand(close, reenableTorqueAfter) {
@@ -2220,6 +2242,10 @@ function handleRobotProfile(msg) {
   }
   if (p.move_status_topic) {
     robotTopics.push(sub(p.move_status_topic, 'std_msgs/msg/String', handleMoveStatus));
+  }
+  document.getElementById('gripper-state-line').classList.toggle('hidden', !p.gripper_state_topic);
+  if (p.gripper_state_topic) {
+    robotTopics.push(sub(p.gripper_state_topic, 'std_msgs/msg/String', handleGripperState));
   }
   // Raw joint state, subscribed directly (rosbridge doesn't apply any
   // node's remaps -- it subscribes to exactly the topic name given, same

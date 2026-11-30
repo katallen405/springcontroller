@@ -19,6 +19,10 @@
   <depend>sensor_msgs</depend>
   <depend>rcl_interfaces</depend>
   <depend>controller_manager_msgs</depend>
+  <depend>control_msgs</depend>
+  <depend>trajectory_msgs</depend>
+  <depend>action_msgs</depend>
+  <depend>builtin_interfaces</depend>
   <depend>rosbridge_server</depend>
   <depend>springcontroller</depend>
   <depend>springcontroller_interfaces</depend>

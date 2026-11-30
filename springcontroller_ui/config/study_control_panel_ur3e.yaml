@@ -18,7 +18,13 @@ study_control_panel_node:
     ros2_control_poll_sec: 0.5
     torque_enable_service: ""
     torque_status_topic: ""
-    # No collision-gated joint move on the UR3e yet.
+    # Moves (joint angles, study start) = one FollowJointTrajectory goal on
+    # the trajectory controller, so torque control has to be off; same
+    # collision check first as the Kinova arms. The joint with the furthest
+    # to go moves at move_max_joint_vel (rad/s).
+    ros2_control_trajectory_action: /scaled_joint_trajectory_controller/follow_joint_trajectory
+    move_max_joint_vel: 0.3
+    min_move_duration_sec: 2.0
     move_to_joint_angles_topic: ""
     move_status_topic: ""
     abort_move_service: ""
@@ -26,6 +32,7 @@ study_control_panel_node:
     # hande_gripper_node (springcontroller, ur3e-hande-gripper branch).
     gripper_command_service: /hande_gripper/gripper_command
     gripper_activate_service: /hande_gripper/activate
+    gripper_state_topic: /hande_gripper/state
     # The Hand-E talks over its own URCap socket, so it moves with the
     # effort controller still active.
     gripper_requires_torque_off: false

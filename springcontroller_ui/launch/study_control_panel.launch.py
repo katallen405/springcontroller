@@ -10,6 +10,10 @@ None of these three touch hardware -- unlike the robot's torque bridge or
 driver and its spring launch file (which this UI deliberately never
 launches/kills itself), so it's safe to bring all three up together in one
 command. robot:=gen3|gen2|ur3e picks the node's config.
+
+include_gripper:=true also starts springcontroller's hande_gripper_node
+(UR3e Robotiq Hand-E over the URCap socket); it never activates or moves
+the jaws on its own.
 """
 import os
 
@@ -19,6 +23,7 @@ from launch.actions import (
     DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription, LogInfo,
     OpaqueFunction, SetEnvironmentVariable,
 )
+from launch.conditions import IfCondition
 from launch.launch_description_sources import AnyLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -29,6 +34,21 @@ ROBOT_CONFIGS = {
     "gen2": "study_control_panel_gen2.yaml",
     "ur3e": "study_control_panel_ur3e.yaml",
 }
+
+# Robots whose driver and spring launch run localhost-only (see
+# gen3_spring.launch.py / gen2_spring.launch.py). The UR driver and
+# ur3e_spring.launch.py don't, and DDS won't connect a localhost-only
+# participant to one that isn't, so the panel can't be either.
+LOCALHOST_ONLY_ROBOTS = {"gen3", "gen2"}
+
+
+def _localhost_only(context):
+    setting = LaunchConfiguration("localhost_only").perform(context)
+    if setting == "auto":
+        enabled = LaunchConfiguration("robot").perform(context) in LOCALHOST_ONLY_ROBOTS
+    else:
+        enabled = setting.lower() in ("true", "1")
+    return [SetEnvironmentVariable("ROS_LOCALHOST_ONLY", "1")] if enabled else []
 
 
 def _orchestration_node(context):
@@ -75,6 +95,17 @@ def generate_launch_description():
             "default) = the robot:= argument's config in this package."
         ),
     )
+    localhost_only_arg = DeclareLaunchArgument(
+        "localhost_only", default_value="auto",
+        description=(
+            "Set ROS_LOCALHOST_ONLY=1 for this launch. 'auto' = true for "
+            "gen3/gen2, false for ur3e; must match the robot's own launches."
+        ),
+    )
+    include_gripper_arg = DeclareLaunchArgument(
+        "include_gripper", default_value="false",
+        description="Also start springcontroller's hande_gripper_node (UR3e Hand-E).",
+    )
 
     rosbridge = IncludeLaunchDescription(
         AnyLaunchDescriptionSource(
@@ -87,6 +118,14 @@ def generate_launch_description():
     )
 
     orchestration_node = OpaqueFunction(function=_orchestration_node)
+
+    gripper_node = Node(
+        package="springcontroller",
+        executable="hande_gripper_node",
+        output="screen",
+        emulate_tty=True,
+        condition=IfCondition(LaunchConfiguration("include_gripper")),
+    )
 
     web_dir = os.path.join(get_package_share_directory("springcontroller_ui"), "web")
     ui_server_process = ExecuteProcess(
@@ -103,20 +142,23 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
+        rosbridge_port_arg,
+        ui_port_arg,
+        robot_arg,
+        config_arg,
+        localhost_only_arg,
+        include_gripper_arg,
         # See gen3_spring.launch.py's copy of this action for why -- keeps
         # this panel's own ROS2/DDS traffic off the Gen3's dedicated
         # Ethernet link, so an E-STOP doesn't hang this UI too, despite it
         # having nothing to do with the robot connection itself. Doesn't
         # affect rosbridge's websocket listener (a separate TCP socket,
         # not DDS) -- the panel stays reachable from other devices on the
-        # LAN as before.
-        SetEnvironmentVariable("ROS_LOCALHOST_ONLY", "1"),
-        rosbridge_port_arg,
-        ui_port_arg,
-        robot_arg,
-        config_arg,
+        # LAN as before. Off for the UR3e (see LOCALHOST_ONLY_ROBOTS).
+        OpaqueFunction(function=_localhost_only),
         rosbridge,
         orchestration_node,
+        gripper_node,
         ui_server_process,
         url_log,
     ])
