@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""
+move_to_test_pose.py -- move the UR3e to a named pose from test_poses.yaml.
+
+    python3 analysis/impedance_id/move_to_test_pose.py test_pose_1
+    python3 analysis/impedance_id/move_to_test_pose.py test_pose_1 --dry-run
+
+One FollowJointTrajectory goal on scaled_joint_trajectory_controller (so
+position hold, not torque mode). Prints the planned move and asks before
+sending it. No collision check: hand on the E-stop.
+
+Wrist 3 turns without limit, so the saved angle is only meaningful within
+one turn: it goes to the equivalent angle nearest where it is now, instead
+of unwinding whatever turns it has picked up since the pose was saved. The
+other joints go to their saved angles. The move takes as long as the joint
+with the furthest to go needs at --max-vel, and at least --min-time.
+"""
+from __future__ import annotations
+
+import argparse
+import math
+import sys
+from pathlib import Path
+
+import yaml
+
+POSES_FILE = Path(__file__).resolve().parent / "test_poses.yaml"
+
+ROBOTS = {
+    "ur3e": {
+        "joint_prefix": "ur3e_",
+        "joint_states": "/joint_states",
+        "controller": "scaled_joint_trajectory_controller",
+        "controller_manager": "/controller_manager",
+        "continuous": {"wrist_3_joint"},
+    },
+}
+
+
+def nearest_equivalent(target: float, current: float) -> float:
+    """target + k*2pi for the integer k that puts it nearest current."""
+    return target + 2 * math.pi * round((current - target) / (2 * math.pi))
+
+
+def plan_move(current: dict, pose: dict, continuous: set,
+              max_vel: float, min_time: float):
+    """
+    current: {unprefixed joint name: angle}. pose: a test_poses.yaml entry.
+    Returns (targets in pose["joint_names"] order, duration s, rows for
+    printing as (name, current, saved, target, delta)).
+    """
+    names, saved = pose["joint_names"], pose["joint_angles"]
+    missing = [n for n in names if n not in current]
+    if missing:
+        raise ValueError(f"no joint state for {missing}")
+    targets, rows = [], []
+    for n, a in zip(names, saved):
+        tgt = nearest_equivalent(a, current[n]) if n in continuous else float(a)
+        targets.append(tgt)
+        rows.append((n, current[n], float(a), tgt, tgt - current[n]))
+    largest = max(abs(r[4]) for r in rows)
+    return targets, max(min_time, largest / max_vel), rows
+
+
+def load_pose(path: Path, robot: str, name: str) -> dict:
+    poses = yaml.safe_load(path.read_text()).get(robot) or {}
+    if name not in poses:
+        raise SystemExit(f"No pose {name!r} for {robot} in {path} (have: {', '.join(poses)})")
+    return poses[name]
+
+
+def _strip(name: str, prefix: str) -> str:
+    return name[len(prefix):] if name.startswith(prefix) else name
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog="See the module docstring for details.")
+    ap.add_argument("pose", help="pose name in the poses file, e.g. test_pose_1")
+    ap.add_argument("--robot", default="ur3e", choices=list(ROBOTS))
+    ap.add_argument("--poses", type=Path, default=POSES_FILE)
+    ap.add_argument("--max-vel", type=float, default=0.3,
+                    help="rad/s for the joint with the furthest to go (default 0.3)")
+    ap.add_argument("--min-time", type=float, default=4.0,
+                    help="shortest move, s (default 4)")
+    ap.add_argument("--dry-run", action="store_true", help="plan and print, don't move")
+    ap.add_argument("-y", "--yes", action="store_true", help="don't ask before moving")
+    a = ap.parse_args(argv)
+    R = ROBOTS[a.robot]
+    pose = load_pose(a.poses, a.robot, a.pose)
+
+    import rclpy
+    from rclpy.action import ActionClient
+    from rclpy.node import Node
+    from sensor_msgs.msg import JointState
+    from control_msgs.action import FollowJointTrajectory
+    from controller_manager_msgs.srv import ListControllers
+    from trajectory_msgs.msg import JointTrajectoryPoint
+
+    rclpy.init()
+    node = Node("move_to_test_pose")
+    try:
+        # Current joint angles
+        msgs = []
+        node.create_subscription(JointState, R["joint_states"], msgs.append, 10)
+        for _ in range(50):
+            if msgs:
+                break
+            rclpy.spin_once(node, timeout_sec=0.1)
+        if not msgs:
+            raise SystemExit(f"No {R['joint_states']} in 5 s: is the UR driver running?")
+        js = msgs[-1]
+        current = {_strip(n, R["joint_prefix"]): p for n, p in zip(js.name, js.position)}
+
+        targets, duration, rows = plan_move(current, pose, R["continuous"],
+                                            a.max_vel, a.min_time)
+        print(f"{a.pose}: move over {duration:.1f} s")
+        print(f"  {'joint':16s} {'now':>10s} {'saved':>10s} {'target':>10s} {'delta':>9s}")
+        for n, c, s, t, d in rows:
+            note = "  (nearest equivalent; turns kept)" if n in R["continuous"] and \
+                abs(t - s) > 1e-6 else ""
+            print(f"  {n:16s} {c:10.4f} {s:10.4f} {t:10.4f} {d:+9.4f}{note}")
+        if a.dry_run:
+            return 0
+
+        # Position hold?
+        cm = node.create_client(ListControllers, f"{R['controller_manager']}/list_controllers")
+        if not cm.wait_for_service(timeout_sec=3.0):
+            raise SystemExit("controller_manager not reachable: is the UR driver running?")
+        fut = cm.call_async(ListControllers.Request())
+        rclpy.spin_until_future_complete(node, fut, timeout_sec=3.0)
+        states = {c.name: c.state for c in fut.result().controller} if fut.result() else {}
+        if states.get(R["controller"]) != "active":
+            raise SystemExit(
+                f"{R['controller']} is {states.get(R['controller'], 'not loaded')}: the arm is "
+                "probably in torque mode. Switch back to position hold first:\n"
+                f"  ros2 control switch_controllers --activate {R['controller']} "
+                "--deactivate forward_effort_controller")
+
+        if not a.yes and input("Move? Hand on the E-stop. [y/N] ").strip().lower() != "y":
+            print("Not moved.")
+            return 1
+
+        client = ActionClient(node, FollowJointTrajectory,
+                              f"/{R['controller']}/follow_joint_trajectory")
+        if not client.wait_for_server(timeout_sec=3.0):
+            raise SystemExit(f"/{R['controller']}/follow_joint_trajectory not available")
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory.joint_names = [R["joint_prefix"] + n for n in pose["joint_names"]]
+        pt = JointTrajectoryPoint()
+        pt.positions = [float(t) for t in targets]
+        pt.velocities = [0.0] * len(targets)
+        pt.time_from_start.sec = int(duration)
+        pt.time_from_start.nanosec = int((duration % 1) * 1e9)
+        goal.trajectory.points = [pt]
+
+        send = client.send_goal_async(goal)
+        rclpy.spin_until_future_complete(node, send, timeout_sec=5.0)
+        handle = send.result()
+        if handle is None or not handle.accepted:
+            raise SystemExit("Goal rejected (see the driver's log).")
+        print("Moving...")
+        res = handle.get_result_async()
+        rclpy.spin_until_future_complete(node, res, timeout_sec=duration + 30.0)
+        r = res.result()
+        if r is None:
+            raise SystemExit("No result: check the arm and the driver's log.")
+        if r.result.error_code != 0:
+            raise SystemExit(f"Move failed: error_code {r.result.error_code} "
+                             f"{r.result.error_string}")
+        print("Done.")
+        return 0
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

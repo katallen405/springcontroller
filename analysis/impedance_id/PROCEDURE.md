@@ -140,22 +140,22 @@ record `/spring_balance/wrench`. UR3e: add it to the `ros2 bag record` line (ste
    ```
    (`gen3_springs_none.yaml` is just `spring_names: [""]`. Nothing in it is Gen3-specific.)
 4. Move to the test pose (poses: [test_poses.yaml](test_poses.yaml)), in position hold, i.e. before
-   this step's switch or after switching back. `test_pose_1`, over 10 s:
+   this step's switch or after switching back (`ros_spring` first):
    ```
-   ros2 action send_goal /scaled_joint_trajectory_controller/follow_joint_trajectory \
-       control_msgs/action/FollowJointTrajectory "{trajectory: {
-         joint_names: [ur3e_shoulder_pan_joint, ur3e_shoulder_lift_joint, ur3e_elbow_joint,
-                       ur3e_wrist_1_joint, ur3e_wrist_2_joint, ur3e_wrist_3_joint],
-         points: [{positions: [-1.4330, -1.8534, 2.0664, 4.0170, -1.5315, 14.3528],
-                   time_from_start: {sec: 10}}]}}"
+   python3 ~/workspace/src/springcontroller/analysis/impedance_id/move_to_test_pose.py test_pose_1
    ```
+   - It prints the move (now / saved / target per joint, and how long) and asks before moving;
+     `--dry-run` only prints. Paced at 0.3 rad/s on the joint with the furthest to go
+     (`--max-vel`), at least 4 s.
+   - Wrist 3 turns without limit and picks up whole turns (2026-12-01 it read 2973.7 rad, ~473
+     turns, vs. 14.35 saved), so it goes to the equivalent angle nearest where it is now instead
+     of unwinding them. The other joints go to their saved angles.
    - No collision check: hand on the E-stop, watch the whole move. The pendant's speed slider
      scales it.
-   - Wrist 3 goes to that exact angle (14.35 rad, wound ~2 turns). If it's been unwound since,
-     it spins the difference: check `ros2 topic echo --once /joint_states` first.
-   - Needs the pendant in Remote Control and `scaled_joint_trajectory_controller` active.
-     Rejected with `Can't accept new action goals. Controller is not running.` = still in torque mode
-     (`forward_effort_controller` active): switch back to position hold (below), then resend.
+   - Needs the pendant in Remote Control. If the arm is in torque mode the script says so and
+     prints the switch-back command. (Sending a goal by hand in torque mode gets
+     `Can't accept new action goals. Controller is not running.`; a move a joint can't keep up
+     with aborts with `State tolerances failed`.)
 
    Then hand the arm to the springs:
    ```
@@ -199,11 +199,19 @@ label() { ros2 topic pub --once -w 1 /impedance_id/label std_msgs/msg/String "{d
 `-w 1` waits until the bag recorder is listening, so it takes a second; run it once the arm is at
 the pose (during the hold before letting go is fine), then start the test.
 
-- **First word = the test**: `drift`, `breakaway`, `pull`, `oscillation` or `stability`.
-- **`5N`, `K80`, `D2`** anywhere in it fill `force_n`, `k_test`, `d_test`. Add direction or
-  anything else after; the whole label goes in `notes`.
-- `overview` gives each motion burst the label sent before (or during) it. Bursts with no new
-  label, like moving back to the pose, come out with a blank `test`: delete those rows.
+- **First word = the test**: `drift`, `breakaway`, `pull`, `oscillation` or `stability`
+  (`label breakaway`, `ros2 topic pub` with "label breakaway": both work).
+- **`5N`, `K80`, `D2`** anywhere in it fill `force_n`, `k_test`, `d_test`. A direction (`+x`, `-y`,
+  `negative y`; UR3e: the pendant's Base frame) is used when the arm doesn't move. Anything else
+  is fine too; the whole label goes in `notes`.
+- **Send it before the test.** Labels containing `done` (end markers) are ignored, so
+  `label breakaway done` after a test is harmless, but a test labeled only afterwards gets no label.
+- `overview` gives each motion burst the label sent before (or during) it, if the burst starts
+  within 15 s. Bursts with no new label, like moving back to the pose, come out with a blank
+  `test`: delete those rows.
+- **A labeled test where the arm doesn't move** (a drift that stays put, a breakaway that never
+  breaks free) still gets a row, marked `[no motion]`, from its label to the next one. For a
+  breakaway, `summary` then reports `Fs_above_N`: Fs is above the largest force you applied.
 - A gauge reading you only know afterwards (breakaway peak, the pull force you actually held)
   can't go in a label sent before the test: put it in the CSV's `force_n`. With the spring
   balance or the UR3e wrist sensor recorded, skip it.
