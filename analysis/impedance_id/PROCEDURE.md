@@ -197,13 +197,36 @@ record `/spring_balance/wrench`. UR3e: add it to the `ros2 bag record` line (ste
 
 ## Labeling each test
 
-Before each test, put a label in the bag so `overview` knows what it was. Define this once per
-terminal (`ros_spring` first on the UR3e machine):
+Before each test, put a label in the bag so `overview` knows what it was.
+
+**Once, in a spare terminal** (not the driver, springs or bag recorder ones), define a `label`
+shortcut. It lasts until that terminal is closed:
 ```
+ros_spring
 label() { ros2 topic pub --once -w 1 /impedance_id/label std_msgs/msg/String "{data: '$*'}"; }
 ```
-`-w 1` waits until the bag recorder is listening, so it takes a second; run it once the arm is at
-the pose (during the hold before letting go is fine), then start the test.
+Without the shortcut, the same thing in full:
+`ros2 topic pub --once -w 1 /impedance_id/label std_msgs/msg/String "{data: 'drift +x'}"`.
+
+**Before each test,** type `label` and what you're about to do, wait for the prompt to come back
+(about a second: `-w 1` waits until the bag recorder has it), then do the test. Send it once the
+arm is at the pose; during the hold before letting go is fine. A session at one pose:
+```
+label drift +x            # then: let go, let it drift, catch it
+label drift +x            # repeat
+label drift +x
+label breakaway +x        # then: pull slowly until it moves
+label breakaway +x
+label breakaway +x
+label breakaway -x        # other direction
+...
+label pull 3N +x          # then: hold 3 N steady while it moves
+label pull 5N +x
+label pull 8N +x
+label oscillation K80 D0  # with an 80 N/m test spring on
+label stability K80 D0
+label stability K112 D0
+```
 
 - **First word = the test**: `drift`, `breakaway`, `pull`, `oscillation` or `stability`
   (`label breakaway`, `ros2 topic pub` with "label breakaway": both work).
