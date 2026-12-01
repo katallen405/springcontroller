@@ -47,7 +47,7 @@ def test_rejects_negative_or_non_numbers():
 def test_other_parameters_are_left_alone():
     g = make_glue()
     res = g._on_set_parameters([param("spring_names", ["tip"]),
-                                param("trajectory_spring.pause_force_n", 9.0)])
+                                param("trajectory_spring.pause_timeout_s", 9.0)])
     assert res.successful and g._pending_gains == {}
 
 
@@ -62,3 +62,19 @@ def test_live_change_clears_a_watchdog_softening():
     assert g._softened is None
     assert (g.spring.stiffness, g.spring.damping) == (60.0, 5.0)
     assert g.spring.rot_stiffness == 6.0                       # restored, not left soft
+
+
+def test_follower_limits_set_live_without_touching_gains():
+    from springcontroller.trajectory_spring import FollowerConfig
+    g = make_glue()
+    g.follower = types.SimpleNamespace(cfg=FollowerConfig())
+    g._softened = {"stiffness": 300.0, "damping": 30.0, "rot_stiffness": 6.0,
+                   "rot_damping": 0.1}
+    res = g._on_set_parameters([param("trajectory_spring.pause_force_n", 50.0),
+                                param("trajectory_spring.goal_force_tolerance_n", 10)])
+    assert res.successful
+    g._apply_pending_gains()
+    assert g.follower.cfg.pause_force_n == 50.0 and g.follower.cfg.goal_force_tol_n == 10.0
+    assert g._softened is not None                 # a limits change keeps a softening
+    assert not g._on_set_parameters(
+        [param("trajectory_spring.pause_moment_nm", -1)]).successful

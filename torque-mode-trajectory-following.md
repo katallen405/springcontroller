@@ -376,8 +376,10 @@ can be set while running; they apply on the next control tick, also mid-goal:
 ```
 ros2 param set /virtual_spring_node trajectory_spring.stiffness 80.0
 ```
-Negative or non-numeric values are refused. Other parameters still need a
-restart.
+The follower's limits `pause_force_n`, `pause_moment_nm`,
+`goal_force_tolerance_n` and `goal_moment_tolerance_nm` can be set live
+too (they don't clear a watchdog softening). Negative or non-numeric values
+are refused. Other parameters still need a restart.
 
 ### Step test: walking up the gains on the arm
 
@@ -387,20 +389,33 @@ the hardware. For each `stiffness:damping` level (default
 1. runs the stability model at the arm's current pose and **skips levels it
    predicts unstable** (`--allow-predicted-unstable` to try them anyway);
 2. sets the gains live, holds the current gripper point;
-3. steps the anchor 1.5 cm along +x, back, +y, back, +z, back (0.3 s
-   each, under the 0.10 m/s anchor speed limit), watching 2.5 s after each;
-4. reports overshoot (% of the step), settling time (within 2 mm), and the
-   ringing left in the last second (mm RMS and its frequency).
+3. moves the anchor along +x, back, +y, back, +z, back, each move timed
+   from where the gripper actually is (min-jerk peak at 80 % of the
+   0.10 m/s anchor limit), watching 3 s after each;
+4. reports how far the arm travelled (% of the step) and how far short it
+   rests (friction), overshoot past the target, settling (within 2 mm of
+   where it rests, for at least 0.5 s), and the ringing about the rest point
+   in the last second (mm RMS and its frequency).
 
-It asks before each level, stops at the first watchdog trip or aborted goal,
-and restores the starting gains at the end (also on Ctrl-C). Results print
-as a table and are saved to `~/gen2_bags/step_test_<time>.json`.
+**Steps are sized by force**, `--force` / stiffness (default 8 N: 13 cm at
+60 N/m, 8 cm at 100, 5 cm at 150; at most `--max-step` 15 cm). The joints
+need about 5 N at the gripper to break away: the first run (2026-12-01) used
+1.5 cm steps, 0.9 N at 60 N/m, and the gripper moved 1 mm. `--step` sets a
+fixed size instead. From START the steps go up, towards the base and
+sideways, away from the table.
+
+During the test the follower's pause limit is raised to 50 N (above the
+10 N force cap) and its goal tolerance set to the cap, so the anchor always
+completes its move instead of pausing behind a stuck arm. It asks before
+each level, stops at the first watchdog trip or aborted goal, and restores
+the gains and limits at the end (also on Ctrl-C). Results print as a table
+and are saved to `~/gen2_bags/step_test_<time>.json`.
 
 ```
 # robot launched (gen2_spring.launch.py start_bridge:=true), torque enabled,
-# arm in an open pose clear of the table, hand on the E-STOP; record a bag
+# arm at START (docs/gen2_hardware_test_procedure.md), hand on the E-STOP
 ~/.springcontroller_venv/bin/python springcontroller/tools/stability_step_test.py
-#   --ladder 60:5,80:5   --axes z   --step 0.01   --no-prompt
+#   --ladder 60:5,80:5   --axes z   --force 6   --no-prompt
 ```
 Its `/rosout` lines start with `step_test:`, so the bag replay lists them as
 events. Compare the ringing frequency with the model's (~3.7 Hz at 60 ms

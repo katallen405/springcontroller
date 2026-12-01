@@ -235,6 +235,10 @@ class TrajectoryActionGlue:
 
     LIVE_GAINS = ("stiffness", "damping", "rot_stiffness", "rot_damping", "max_force",
                   "max_moment", "null_stiffness", "null_damping")
+    # Follower limits settable live: parameter name -> FollowerConfig field.
+    LIVE_LIMITS = {"pause_force_n": "pause_force_n", "pause_moment_nm": "pause_moment_nm",
+                   "goal_force_tolerance_n": "goal_force_tol_n",
+                   "goal_moment_tolerance_nm": "goal_moment_tol_nm"}
 
     def _on_set_parameters(self, params):
         """Validate trajectory_spring.<gain> changes and queue them for tick()."""
@@ -244,7 +248,7 @@ class TrajectoryActionGlue:
             if not prm.name.startswith("trajectory_spring."):
                 continue
             key = prm.name[len("trajectory_spring."):]
-            if key not in self.LIVE_GAINS:
+            if key not in self.LIVE_GAINS and key not in self.LIVE_LIMITS:
                 continue                      # read at startup only; accepted as before
             value = prm.value
             if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
@@ -260,6 +264,11 @@ class TrajectoryActionGlue:
         """Control-loop side of a live gain change."""
         with self._lock:
             updates, self._pending_gains = self._pending_gains, {}
+        limits = {k: updates.pop(k) for k in list(updates) if k in self.LIVE_LIMITS}
+        for k, v in limits.items():
+            setattr(self.follower.cfg, self.LIVE_LIMITS[k], v)
+        if limits:
+            self._node.get_logger().info(f"trajectory_spring limits set live: {limits}")
         if not updates:
             return
         if self._softened is not None:
