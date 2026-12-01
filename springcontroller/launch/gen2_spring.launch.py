@@ -93,6 +93,19 @@ GEN2_TRAJECTORY_DEFAULTS = {
     "trajectory_spring.goal_moment_tolerance_nm": 1.2,
 }
 
+# Joint friction compensation (friction_compensation.py), off by default;
+# all live: ros2 param set /virtual_spring_node friction_compensation.enabled true
+# Sliding friction per joint from the 2026-12-01 step-test bags (N*m): joints
+# 1, 2, 4, 6 fitted; 3 and 5 rough (little motion), 7 none.
+GEN2_FRICTION_DEFAULTS = {
+    "friction_compensation.enabled": False,
+    "friction_compensation.coulomb_nm": [0.35, 0.53, 0.2, 0.52, 0.3, 0.59, 0.0],
+    "friction_compensation.scale": 0.6,
+    "friction_compensation.velocity_band_rad_s": 0.02,
+    "friction_compensation.static_assist": 0.5,
+    "friction_compensation.assist_band_nm": 0.5,
+}
+
 
 def record_regex(topics):
     """ros2 bag --regex matching every /virtual_spring_node/ topic plus
@@ -206,6 +219,7 @@ def generate_launch_description():
                 "spring_ramp_duration_sec": LaunchConfiguration("spring_ramp_duration_sec"),
                 "caution_threshold": LaunchConfiguration("caution_threshold"),
                 **GEN2_TRAJECTORY_DEFAULTS,
+                **GEN2_FRICTION_DEFAULTS,
             },
             LaunchConfiguration("config"),   # a config that sets trajectory_spring.* wins
         ],

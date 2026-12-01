@@ -93,3 +93,29 @@ def test_watchdog_escalates_when_softening_does_not_help():
     assert glue.watchdog_trips >= 2
     glue.on_unstable.assert_called()          # asked the node to disable torque
     assert "disabling torque" in glue.on_unstable.call_args[0][0]
+
+
+# ── friction compensation (springcontroller/friction_compensation.py) ────────
+
+MEASURED_FRICTION = [0.35, 0.53, 0.2, 0.52, 0.3, 0.59, 0.1]   # N*m, 2026-12-01 bags
+
+
+def compensated(k, b, scale, band=0.02, pose="onset"):
+    from springcontroller.friction_compensation import FrictionCompensator
+    c = FrictionCompensator(coulomb_nm=MEASURED_FRICTION[:6] + [0.0], enabled=True,
+                            scale=scale, velocity_band_rad_s=band)
+    return model.simulate(model.POSES[pose], model.gains(k, b), delay_ticks=6,
+                          coulomb=MEASURED_FRICTION, viscous=0.3,
+                          extra_torque=lambda v, tau: c.compute(v, tau))[0]
+
+
+def test_compensation_at_the_default_scale_keeps_working_gains_stable():
+    assert compensated(60, 5, 0.6) < 1.0
+    assert compensated(100, 5, 0.6) < 1.0
+
+
+def test_compensating_too_much_destabilises_stiffer_gains():
+    # Friction is part of what keeps the delayed loop stable: 0.8 of it
+    # removed makes 150/5 blow up (stable without compensation).
+    assert compensated(150, 5, 0.0) < 1.0
+    assert compensated(150, 5, 0.8, pose="start") > 1.0

@@ -421,6 +421,42 @@ Its `/rosout` lines start with `step_test:`, so the bag replay lists them as
 events. Compare the ringing frequency with the model's (~3.7 Hz at 60 ms
 delay); a different frequency means the delay estimate needs refining.
 
+### Joint friction compensation
+
+The Gen2's joints keep 0.35–0.6 N·m of sliding friction in torque mode
+(joints 1, 2, 4, 6; 2026-12-01 step-test bags). At the gripper that's 1–3 N
+while moving and ~5 N to break away, so a 60 N/m spring leaves the arm
+several cm short of its anchor (the pick-and-place reach failures).
+`springcontroller/friction_compensation.py` adds a feedforward torque per joint:
+- moving: `scale × Fc × tanh(q̇ / velocity_band)`, with the joint's velocity;
+- at rest: `scale × static_assist × Fc`, in the direction the springs push
+  that joint (saturating at `assist_band_nm`), fading out as it moves.
+
+It's spring-side torque: only with torque enabled and springs on, ramped in
+with them, zeroed/scaled by the collision clamp, never touching gravity comp.
+Published on `~/friction_compensation_torques` (so bags record it).
+
+| parameter (`friction_compensation.`, all live) | Gen2 launch default | |
+|---|---|---|
+| `enabled` | false | |
+| `coulomb_nm` | [0.35, 0.53, 0.2, 0.52, 0.3, 0.59, 0.0] | per joint; 3 and 5 rough, 7 none |
+| `scale` | 0.6 | fraction compensated; ≤ 1 enforced |
+| `velocity_band_rad_s` | 0.02 | smoothing near zero speed |
+| `static_assist` | 0.5 | at-rest push, fraction of `scale × Fc` |
+| `assist_band_nm` | 0.5 | spring torque for the full assist |
+
+```
+ros2 param set /virtual_spring_node friction_compensation.enabled true
+ros2 param set /virtual_spring_node friction_compensation.scale 0.4
+```
+
+**Stability: friction is part of what keeps the delayed loop stable.** In
+the model (`gen2_stability_model.py`, measured friction, 60 ms delay),
+compensating 60 % keeps 60/5 and 100/5 stable at both recorded poses, but
+150/5 becomes marginal and 80 % makes 150/5 unstable. With compensation on:
+**stiffness ≤ 100 N/m, scale ≤ 0.6**, watchdog armed. Never compensate the
+viscous part (it doesn't).
+
 **Not yet covered:** rotation gains with rotation held (the 2026-11-20 wrist
 swinging, 2.5–3 s period, may be the same delay effect), more poses, the
 delay's source (bridge, USB or firmware torque loop) and whether it varies.

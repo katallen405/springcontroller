@@ -96,6 +96,27 @@ Fresh launch (A) for its own bag, START and enable as above.
    `ros2 service call /virtual_spring_node/set_payload springcontroller_interfaces/srv/SetPayload "{mass_kg: 0.0}"`
 4. Ctrl-C the launch to close the bag.
 
+## Test 3: joint friction compensation (60/5 only)
+
+Fresh launch, START and enable as above; hand on the E-STOP. Compensation
+is off by default; keep stiffness ≤ 100 N/m with it on (see the
+torque-mode doc).
+1. Baseline, compensation off:
+   ```
+   ~/.springcontroller_venv/bin/python springcontroller/tools/stability_step_test.py --ladder 60:5 --force 6
+   ```
+2. Turn it on at a low scale, push the arm gently by hand: it should feel
+   lighter, not move on its own. If it drifts or buzzes, turn it off.
+   ```
+   ros2 param set /virtual_spring_node friction_compensation.scale 0.3
+   ros2 param set /virtual_spring_node friction_compensation.enabled true
+   ```
+3. Same step test at scale 0.3, then 0.6 (`ros2 param set ... scale 0.6`),
+   returning to START between runs. Compare travel % and rest error with the
+   baseline; watch for ringing and watchdog trips.
+4. If 0.6 is clean: pick and place with compensation on.
+5. Turn it off: `ros2 param set /virtual_spring_node friction_compensation.enabled false`.
+
 ## After the session
 
 ```

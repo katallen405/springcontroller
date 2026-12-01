@@ -226,6 +226,13 @@ b ≈ 2 · 0.00094 / 0.01 ≈ **0.19 N·m·s/rad** at 100 Hz.
   towards the base, 1.7 N away, 1 / 0.45 N sideways, 1.5 N up and −0.3 N
   down. That's Coulomb friction (plus a gravity offset) seen through the
   arm's Jacobian, and it's much larger than the model's.
+- Per joint (same bags, fit on moving samples): sliding friction about
+  0.35 / 0.53 / ~0.1 / 0.52 / ? / 0.59 / ? N·m for joints 1–7 (3 rough,
+  5 and 7 didn't move enough). With these in the model (`coulomb` per
+  joint), friction turns out to be part of what keeps the delayed loop
+  stable: joint friction compensation (`friction_compensation.py`) at 60 %
+  keeps 60/5 and 100/5 stable but makes 150/5 marginal; at 80 %, 150/5 is
+  unstable. Pinned in `test/test_gen2_stability_model.py`.
 
 ## Reproducing
 

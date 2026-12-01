@@ -293,6 +293,7 @@ from springcontroller.virtual_spring import (
 )
 from springcontroller.urdf_arm_configuration import URDFArmConfiguration
 from springcontroller.trajectory_action import TrajectoryActionGlue
+from springcontroller.friction_compensation import FrictionCompensator
 from rclpy.executors import MultiThreadedExecutor
 from springcontroller.external_torque_observer import (
     ExternalTorqueObserver, amplification_torque,
@@ -1126,6 +1127,27 @@ class VirtualSpringNode(Node):
             self._update_collision_thresholds_cb,
         )
 
+        # Joint friction compensation (friction_compensation.py): spring-side
+        # feedforward against joint friction, off by default. All
+        # friction_compensation.* parameters are live (own set-parameters
+        # callback; the new compensator is swapped in whole).
+        fc_defaults = FrictionCompensator()
+        for name in FrictionCompensator.LIVE:
+            default = getattr(fc_defaults, name)
+            self.declare_parameter(f"friction_compensation.{name}",
+                                   [0.0] if name == "coulomb_nm" else default)
+        self._friction = FrictionCompensator(**{
+            name: (list(self.get_parameter(f"friction_compensation.{name}").value)
+                   if name == "coulomb_nm"
+                   else self.get_parameter(f"friction_compensation.{name}").value)
+            for name in FrictionCompensator.LIVE})
+        self.add_on_set_parameters_callback(self._on_friction_parameters)
+        self.get_logger().info(f"Friction compensation: {self._friction.describe()}")
+        # Always published (zeros when inactive), like ~/idle_amplification_torques.
+        self._friction_torque_pub = self.create_publisher(
+            JointState, "~/friction_compensation_torques", 10
+        )
+
         # Held-object weight (~/set_payload): torques holding a point mass on
         # a link up against gravity, ramped, added alongside gravity comp.
         self.declare_parameter("max_payload_kg", 1.0)
@@ -1232,6 +1254,27 @@ class VirtualSpringNode(Node):
         response.success = True
         response.message = f"joint_limit_repulsion_enabled = {request.data}"
         return response
+
+    def _on_friction_parameters(self, params):
+        """Validate live friction_compensation.* changes and swap in a new
+        compensator (the control loop reads self._friction once per tick)."""
+        from rcl_interfaces.msg import SetParametersResult
+        changes = {}
+        for prm in params:
+            if not prm.name.startswith("friction_compensation."):
+                continue
+            key = prm.name[len("friction_compensation."):]
+            if key not in FrictionCompensator.LIVE:
+                return SetParametersResult(successful=False, reason=f"unknown {prm.name}")
+            n = self._arm.n_dof if getattr(self, "_arm", None) is not None else 7
+            why = FrictionCompensator.validate(key, prm.value, n)
+            if why:
+                return SetParametersResult(successful=False, reason=f"{prm.name} {why}")
+            changes[key] = prm.value
+        if changes and hasattr(self, "_friction"):
+            self._friction = self._friction.updated(changes)
+            self.get_logger().info(f"Friction compensation set live: {self._friction.describe()}")
+        return SetParametersResult(successful=True)
 
     def _set_idle_amplification_cb(self, request, response):
         if request.data and self._ext_observer is None:
@@ -1771,6 +1814,22 @@ class VirtualSpringNode(Node):
             idle_amp_msg.name = self._arm.joint_names
             idle_amp_msg.effort = idle_amp_out.tolist()
             self._idle_amp_torque_pub.publish(idle_amp_msg)
+
+            # Friction compensation: spring-side as well (the collision clamp
+            # scales/zeroes it, gravity comp untouched); only with torque on
+            # and springs on, ramped in with them. Its at-rest assist follows
+            # the springs' own torque (spring_only_torques minus idle amp).
+            friction_out = np.zeros(self._arm.n_dof)
+            if self._last_torque_status == "ENABLED" and self._springs_on:
+                friction_out = spring_scale * self._friction.compute(
+                    qdot, spring_only_torques - idle_amp_out)
+            torques = torques + friction_out
+            spring_only_torques = spring_only_torques + friction_out
+            friction_msg = JointState()
+            friction_msg.header.stamp = now.to_msg()
+            friction_msg.name = self._arm.joint_names
+            friction_msg.effort = friction_out.tolist()
+            self._friction_torque_pub.publish(friction_msg)
 
             # Self-collision safety scaling (throttled -- see
             # collision_check_interval_sec)
