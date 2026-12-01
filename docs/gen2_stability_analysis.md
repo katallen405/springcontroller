@@ -218,6 +218,14 @@ b ≈ 2 · 0.00094 / 0.01 ≈ **0.19 N·m·s/rad** at 100 Hz.
   about 5 N to break away and about 1.1 N while moving, at the gripper.
   Gravity compensation is about 0.7 N short (down). The model's Coulomb
   0.3 N*m and viscous 0.3 are guesses; these give a first check.
+- Full ladder (2026-12-01 15:37, START, 6 N steps in x, y, z): 60/5, 80/5,
+  100/5, 100/10 and 150/5 all stable, no ringing, overshoot ≤ 10 % up to
+  100 N/m and 22 % at 150/5. Agrees with the model (all stable at START),
+  but doesn't locate the edge. The spring force left when the arm stops is
+  about the same at every stiffness, and depends on direction: about 3 N
+  towards the base, 1.7 N away, 1 / 0.45 N sideways, 1.5 N up and −0.3 N
+  down. That's Coulomb friction (plus a gravity offset) seen through the
+  arm's Jacobian, and it's much larger than the model's.
 
 ## Reproducing
 
