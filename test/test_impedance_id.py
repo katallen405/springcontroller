@@ -685,24 +685,47 @@ def test_overview_drafts_segments(tmp_path):
 
 def test_parse_label():
     assert impedance_id.parse_label("pull 5N +x") == {
-        "notes": "pull 5N +x", "test": "pull", "force_n": "5"}
+        "notes": "pull 5N +x", "test": "pull", "force_n": "5", "axis_dir": "x"}
     assert impedance_id.parse_label("Breakaway 4.5 N -y") == {
-        "notes": "Breakaway 4.5 N -y", "test": "breakaway", "force_n": "4.5"}
+        "notes": "Breakaway 4.5 N -y", "test": "breakaway", "force_n": "4.5", "axis_dir": "-y"}
     assert impedance_id.parse_label("stability K80 D2 run 3") == {
         "notes": "stability K80 D2 run 3", "test": "stability", "k_test": "80", "d_test": "2"}
     # not a test name: notes only; "N" inside words doesn't count as newtons
     assert impedance_id.parse_label("adjust cord, Nothing else") == {
         "notes": "adjust cord, Nothing else"}
+    # a leading "label" (as recorded on 2026-11-30) is dropped; spelled-out directions
+    assert impedance_id.parse_label("label breakaway 2: negative y") == {
+        "notes": "breakaway 2: negative y", "test": "breakaway", "axis_dir": "-y"}
+
+
+def test_end_markers():
+    assert impedance_id.is_end_marker("label breakaway 2-done")
+    assert impedance_id.is_end_marker("breakaway 2: negative y done (minimal movement at 5N)")
+    assert impedance_id.is_end_marker("") and impedance_id.is_end_marker("label ")
+    assert not impedance_id.is_end_marker("label drift 1")
 
 
 def test_label_bursts_skips_unlabeled_moves():
     wins = [(1.0, 2.0), (3.0, 4.0), (6.0, 7.0), (9.0, 10.0)]
     # a label before burst 1; burst 2 (the move back) ends before the next
     # label, so it gets none; two labels before burst 3 (the later wins);
-    # one sent during burst 4 (a hold merged into the move back) still counts
-    got = impedance_id.label_bursts(wins, [0.5, 4.5, 5.5, 9.5],
-                                    ["drift", "old", "pull 3N", "osc"])
-    assert got == ["drift", None, "pull 3N", "osc"]
+    # one sent during burst 4 (a hold merged into the move back) still
+    # counts; the end marker after it is ignored
+    labels = ["drift", "old", "pull 3N", "osc", "osc done"]
+    got = impedance_id.label_bursts(wins, [0.5, 4.5, 5.5, 9.5, 9.8], labels)
+    assert [labels[k] if k is not None else None for k in got] == \
+        ["drift", None, "pull 3N", "osc"]
+    # a label whose next burst is a minute later: that test didn't move
+    assert impedance_id.label_bursts([(70.0, 72.0)], [5.0], ["drift"]) == [None]
+
+
+def test_unmatched_label_rows_for_tests_that_never_moved():
+    labels_t = [10.0, 14.0, 30.0, 31.0]
+    labels = ["breakaway +y", "breakaway done", "pull 5N", "note to self"]
+    rows = impedance_id.unmatched_label_rows(labels_t, labels, used={2}, t_end=100.0)
+    # breakaway: from just before its label to the next label (the end
+    # marker); pull was used by a burst; "note to self" isn't a test
+    assert rows == [(9.5, 14.0, 0)]
 
 
 def test_overview_fills_tests_from_labels(tmp_path):
@@ -718,3 +741,35 @@ def test_overview_fills_tests_from_labels(tmp_path):
     assert [(r["test"], r["k_test"], r["d_test"], r["notes"]) for r in rows] == [
         ("oscillation", "80", "0", "oscillation K80 D0"),
         ("stability", "112", "2", "stability K112 D2")]
+
+
+def test_breakaway_that_never_moves_from_bag(tmp_path):
+    """Labeled breakaways where the arm doesn't move (UR3e at 5 N on
+    2026-11-30): overview still drafts a row from the label, and fit/summary
+    report Fs as above the largest force applied."""
+    pytest.importorskip("rosbag2_py")
+    t = np.arange(0.0, 6.0, DT)
+    x = RNG.normal(0, 2e-5, len(t))                     # holding still
+    f = np.array([4.0 * _ramp(ti, 1.0, 4.0, rise=1.5) for ti in t])   # to 4 N, no slip
+    bag = tmp_path / "ur3e_stuck"
+    _write_ur3e_bag(bag, [(0.0, t, x, f)], wrench=False, balance=True,
+                    labels=[(0.6, "label breakaway +y"), (5.0, "label breakaway done")])
+    out = tmp_path / "res"
+    impedance_id.main(["overview", str(bag), "--robot", "ur3e", "--out", str(out)])
+    with open(out / "ur3e_stuck_segments.csv", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 1
+    r = rows[0]
+    assert (r["test"], r["axis"], float(r["start"]), float(r["end"])) == ("breakaway", "y", 0.1, 5.0)
+    assert r["notes"].endswith("[no motion]")
+
+    impedance_id.main(["fit", str(out / "ur3e_stuck_segments.csv"), "--out", str(out)])
+    with open(out / "results.csv", newline="") as fh:
+        (res,) = list(csv.DictReader(fh))
+    assert res["moved"] == "False"
+    assert float(res["F_max_no_break"]) == pytest.approx(4.0, rel=0.05)
+    impedance_id.main(["summary", str(out / "results.csv")])
+    with open(out / "step1_summary.csv", newline="") as fh:
+        (s1,) = list(csv.DictReader(fh))
+    assert float(s1["Fs_above_N"]) == pytest.approx(4.0, rel=0.05)
+    assert s1["Fs_N"] == ""

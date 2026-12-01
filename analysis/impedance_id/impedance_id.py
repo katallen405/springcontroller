@@ -101,8 +101,16 @@ import idfit  # noqa: E402
 
 TESTS = ("drift", "breakaway", "pull", "oscillation", "stability")
 # Breakaway peak search around the onset for the camera spring balance: its
-# 5-frame median at ~30 Hz shows the peak ~0.1 s late.
+# 5-frame median shows the peak ~2 frames late (~0.07 s at 30 Hz, ~0.13 s at
+# 15 Hz). post_s grows to 3 frames for slower cameras (balance_window()).
 BALANCE_WINDOW = {"pre_s": 0.3, "post_s": 0.2}
+
+
+def balance_window(bal_dt: float) -> dict:
+    post = BALANCE_WINDOW["post_s"]
+    if np.isfinite(bal_dt):
+        post = max(post, 3 * bal_dt)
+    return {"pre_s": BALANCE_WINDOW["pre_s"], "post_s": post}
 SEGMENT_COLUMNS = ["bag", "robot", "pose", "test", "start", "end", "axis",
                    "force_n", "k_test", "d_test", "notes"]
 
@@ -185,38 +193,88 @@ _LABEL_FIELDS = (
 )
 
 
+_AXIS_WORD = re.compile(r"(?:^|\s)([+-]?)([xyz])(?=$|[\s,:;)])")
+_AXIS_SPELLED = re.compile(r"\b(positive|negative|pos|neg)\s+([xyz])\b", re.I)
+
+
+def clean_label(text: str) -> str:
+    """Label text without a leading "label" (sending "label drift" through
+    the label shell function, or `ros2 topic pub` by hand, records that word too)."""
+    return re.sub(r"^\s*label\b[\s:]*", "", text, flags=re.I).strip()
+
+
+def is_end_marker(text: str) -> bool:
+    """Labels that only mark the end of a test ("breakaway 2-done") or are
+    empty: ignored, so they don't land on the next test's burst."""
+    t = clean_label(text)
+    return not t or re.search(r"\bdone\b", t, re.I) is not None
+
+
 def parse_label(text: str) -> dict:
     """
     A test label typed during the session, e.g. "pull 5N +x" or
     "stability K80 D2": the first word is the test (if it's one of TESTS),
-    plus force_n / k_test / d_test when the text gives them. The whole
+    plus force_n / k_test / d_test when the text gives them, and axis_dir
+    ("+x", "-y", "negative y", ...) when it names a direction. The whole
     label also goes in notes.
     """
+    text = clean_label(text)
     words = text.split()
-    out = {"notes": text.strip()}
-    if words and words[0].lower() in TESTS:
-        out["test"] = words[0].lower()
+    out = {"notes": text}
+    if words and words[0].lower().rstrip(":,") in TESTS:
+        out["test"] = words[0].lower().rstrip(":,")
     for col, pat in _LABEL_FIELDS:
         m = pat.search(text)
         if m:
             out[col] = m.group(1)
+    m = _AXIS_SPELLED.search(text)
+    if m:
+        out["axis_dir"] = ("-" if m.group(1).lower().startswith("neg") else "") + m.group(2)
+    else:
+        m = _AXIS_WORD.search(text)
+        if m:
+            out["axis_dir"] = ("-" if m.group(1) == "-" else "") + m.group(2)
     return out
 
 
-def label_bursts(wins, labels_t, labels) -> list:
-    """For each motion burst (t_start, t_end), its label or None. A label
-    goes to the burst in progress or next to start when it was published
-    (the first burst ending after it), so one sent during the hold before
-    letting go still counts even if that hold merged into the move back to
-    the pose; the latest wins if several land on one burst. Bursts that
-    ended before any new label (moves back to the pose, bumps) get none."""
+def label_bursts(wins, labels_t, labels, max_wait_s: float = 15.0) -> list:
+    """For each motion burst (t_start, t_end), the index of its label in
+    `labels`, or None. A label goes to the burst in progress or next to
+    start when it was published (the first burst ending after it), so one
+    sent during the hold before letting go still counts even if that hold
+    merged into the move back to the pose; the latest wins if several land
+    on one burst. End markers and empty labels are skipped. Bursts that
+    ended before any new label (moves back to the pose, bumps) get none.
+    A burst starting more than max_wait_s after the label isn't its test:
+    that test didn't move (see unmatched_label_rows)."""
     out = [None] * len(wins)
-    for t, lab in sorted(zip(labels_t, labels), key=lambda p: p[0]):
-        for i, (_, w1) in enumerate(wins):
-            if w1 >= t:
-                out[i] = lab
+    order = sorted(range(len(labels)), key=lambda k: labels_t[k])
+    for k in order:
+        if is_end_marker(labels[k]):
+            continue
+        for i, (w0, w1) in enumerate(wins):
+            if w1 >= labels_t[k]:
+                if w0 - labels_t[k] <= max_wait_s:
+                    out[i] = k
                 break
     return out
+
+
+def unmatched_label_rows(labels_t, labels, used, t_end, max_len_s=20.0):
+    """
+    (start, end, label index) for labeled tests that produced no motion
+    burst, e.g. a breakaway that never broke free: from just before the
+    label to the next label (end markers included), at most max_len_s.
+    """
+    rows = []
+    times = sorted(labels_t)
+    for k, (t, lab) in enumerate(zip(labels_t, labels)):
+        if k in used or is_end_marker(lab) or "test" not in parse_label(lab):
+            continue
+        later = [tt for tt in times if tt > t]
+        end = min(later[0] if later else t_end, t + max_len_s, t_end)
+        rows.append((max(0.0, t - 0.5), end, k))
+    return rows
 
 
 def cmd_overview(a):
@@ -237,14 +295,32 @@ def cmd_overview(a):
     has_labels = "labels" in data
     burst_labels = (label_bursts(wins, data["labels_t"], data["labels"]) if has_labels
                     else [None] * len(wins))
-    for (w0, w1), lab in zip(wins, burst_labels):
-        row = {"bag": str(Path(a.bag).resolve()), "robot": a.robot, "pose": "",
-               "test": "", "start": round(max(0.0, w0 - 1.0), 2),
-               "end": round(min(tu[-1], w1 + 1.5), 2), "axis": "auto",
-               "force_n": "", "k_test": "", "d_test": "", "notes": ""}
-        if lab is not None:
-            row.update(parse_label(lab))
+
+    def new_row(t0, t1):
+        return {"bag": str(Path(a.bag).resolve()), "robot": a.robot, "pose": "",
+                "test": "", "start": round(t0, 2), "end": round(t1, 2), "axis": "auto",
+                "force_n": "", "k_test": "", "d_test": "", "notes": ""}
+
+    for (w0, w1), k in zip(wins, burst_labels):
+        row = new_row(max(0.0, w0 - 1.0), min(tu[-1], w1 + 1.5))
+        if k is not None:
+            info = parse_label(data["labels"][k])
+            info.pop("axis_dir", None)   # the motion gives the axis
+            row.update(info)
         rows.append(row)
+    n_still = 0
+    if has_labels:
+        used = {k for k in burst_labels if k is not None}
+        for t0, t1, k in unmatched_label_rows(data["labels_t"], data["labels"], used, tu[-1]):
+            # No motion to take an axis from: use the label's direction, if any.
+            row = new_row(t0, t1)
+            info = parse_label(data["labels"][k])
+            row["axis"] = info.pop("axis_dir", "auto").lstrip("-")
+            info["notes"] += " [no motion]"
+            row.update(info)
+            rows.append(row)
+            n_still += 1
+        rows.sort(key=lambda r: r["start"])
     seg_path = out / f"{name}_segments.csv"
     _write_csv(seg_path, rows, SEGMENT_COLUMNS)
 
@@ -274,8 +350,8 @@ def cmd_overview(a):
         for tl, lab in zip(data["labels_t"], data["labels"]):
             for axx in ax:
                 axx.axvline(tl, color="C2", lw=0.8, ls="--")
-            ax[3].text(tl, ax[3].get_ylim()[1], f" {lab}", va="top", fontsize=7,
-                       color="C2", rotation=90)
+            ax[3].text(tl, ax[3].get_ylim()[1], f" {clean_label(lab)}", va="top", fontsize=7,
+                       color="0.5" if is_end_marker(lab) else "C2", rotation=90)
     ax[-1].set_xlabel("seconds since first joint state")
     for axx in ax:
         axx.grid(alpha=0.3)
@@ -294,8 +370,9 @@ def cmd_overview(a):
           f";  spring balance: {'yes (breakaway/pull force read from the bag)' if has_bal else 'no'}")
     print(f"{len(rows)} motion bursts -> {seg_path}")
     if has_labels:
-        n_lab = sum(1 for r in rows if r["test"])
-        print(f"labels: {len(data['labels'])} in the bag; {n_lab} bursts got a test from one. "
+        n_lab = sum(1 for r in rows if r["test"]) - n_still
+        print(f"labels: {len(data['labels'])} in the bag; {n_lab} bursts got a test from one; "
+              f"{n_still} labeled tests had no motion (rows marked [no motion]). "
               "Unlabeled bursts (blank test) are usually moves back to the pose: delete them.")
     print(f"plot -> {png}")
     gauge = "" if has_bal or "wrench_f" in data else " (and force_n for gauge tests)"
@@ -332,7 +409,8 @@ def segment_signals(data, fk, t0, t1, axis, a):
     x_raw = idfit.project(P, u)
     x, v, acc = idfit.sg_derivs(x_raw, dt, a.sg_window_ms / 1000)
     s = {"t": tu, "dt": dt, "P": P, "u": u, "x": x, "x_raw": x_raw, "v": v, "a": acc,
-         "f": None, "f_source": "", "f_bal": None, "tau": None}
+         "f": None, "f_source": "", "f_bal": None, "f_mag": None, "bal_dt": np.nan,
+         "tau": None}
 
     if "wrench_f" in data:
         wt, wf = data["wrench_t"], data["wrench_f"]
@@ -343,6 +421,8 @@ def segment_signals(data, fk, t0, t1, axis, a):
             f_axis = fb @ u
             tare = tu >= tu[-1] - a.tare_s
             f_axis = f_axis - np.median(f_axis[tare])
+            # whole force, any direction (a test that never moved has no axis)
+            s["f_mag"] = np.linalg.norm(fb - np.median(fb[tare], axis=0), axis=1)
             # smooth with the same SG window so force and acceleration line up
             s["f"] = idfit.sg_derivs(f_axis, dt, a.sg_window_ms / 1000)[0]
             s["f_source"] = "wrench"
@@ -354,6 +434,7 @@ def segment_signals(data, fk, t0, t1, axis, a):
             # pulling the tip the way it goes. Signed by the direction of the
             # segment's largest excursion along the axis.
             tension = np.clip(np.interp(tu, bt[bsel], bf[bsel]), 0.0, None)
+            s["bal_dt"] = float(np.median(np.diff(bt[bsel])))
             peak = x[np.argmax(np.abs(x - x[0]))] - x[0]
             s["f_bal"] = (1.0 if peak >= 0 else -1.0) * tension
             if s["f"] is None:
@@ -381,7 +462,15 @@ def fit_segment(row, s, a):
         out.update(idfit.fit_drift(s["t"], s["x"], s["v"], a.threshold))
     elif test == "breakaway":
         out.update(idfit.fit_breakaway(s["t"], s["v"], s["f"], a.threshold,
-                                       **(BALANCE_WINDOW if s["f_source"] == "balance" else {})))
+                                       **(balance_window(s["bal_dt"])
+                                          if s["f_source"] == "balance" else {})))
+        if not out["moved"]:
+            # Never broke free: Fs is above the largest force applied.
+            mag = s["f_bal"] if s["f_bal"] is not None else s["f_mag"]
+            if mag is not None:
+                out["F_max_no_break"] = float(np.max(np.abs(mag)))
+                out["warning"] = (f"didn't break away: Fs > {out['F_max_no_break']:.2f} N "
+                                  "(largest force applied)")
     elif test == "pull":
         out.update(idfit.fit_pull(s["t"], s["v"], s["f"], a.threshold))
     elif test == "oscillation":
@@ -408,7 +497,7 @@ def fit_segment(row, s, a):
     if s["f_source"] == "wrench" and s["f_bal"] is not None:
         if test == "breakaway":
             out["bal_Fs"] = idfit.fit_breakaway(s["t"], s["v"], s["f_bal"], a.threshold,
-                                                **BALANCE_WINDOW)["Fs_measured"]
+                                                **balance_window(s["bal_dt"]))["Fs_measured"]
         elif test == "pull":
             out["bal_F"] = idfit.fit_pull(s["t"], s["v"], s["f_bal"], a.threshold)["F_measured"]
 
@@ -424,7 +513,9 @@ def fit_segment(row, s, a):
         ft = idfit.regress_dynamics(s["f"], s["v"], s["a"], x=s["x"], k_test=k, d_test=d,
                                     mask=mask)
         out.update({f"ft_{kk}": vv for kk, vv in ft.items()})
-    if out["off_axis"] > 0.3:
+    # Off-axis only means something once the tip actually moved (> ~3 mm):
+    # sub-mm jitter of an arm that stayed put has no direction.
+    if out["off_axis"] > 0.3 and out["excursion_cm"] > 0.3:
         out["warning"] = (out.get("warning", "") + "; " if out.get("warning") else "") + \
             f"motion {out['off_axis']:.0%} off-axis"
     return out, curve
@@ -693,7 +784,12 @@ def summarize(rows: list[dict], tol: float = 0.2, T_override: float | None = Non
                    else _float(r.get("F_measured"))) for r in pulls]
         line = idfit.fit_force_speed_line(F_pull, [_float(r.get("v_steady")) for r in pulls])
         Fs = _med([(_float(r.get("force_n")) if np.isfinite(_float(r.get("force_n")))
-                    else _float(r.get("Fs_measured"))) for r in by["breakaway"]])
+                    else _float(r.get("Fs_measured"))) for r in by["breakaway"]
+                   if str(r.get("moved")) != "False"])
+        # Breakaways that never broke free: Fs is at least the largest force tried.
+        no_break = [_float(r.get("F_max_no_break")) for r in by["breakaway"]
+                    if str(r.get("moved")) == "False"]
+        Fs_above = max([f for f in no_break if np.isfinite(f)], default=np.nan)
         a0 = _med([_float(r.get("a0")) for r in by["drift"]])
         v_term = _med([_float(r.get("v_terminal")) for r in by["drift"]
                        if str(r.get("terminal_reached")) == "True"])
@@ -734,6 +830,7 @@ def summarize(rows: list[dict], tol: float = 0.2, T_override: float | None = Non
             "M_kg": M_best, "b_Ns_per_m": b_best,
             "Fc_N": Fc_best,
             "Fs_N": Fs,
+            "Fs_above_N": Fs_above,
             "F_bias_N": F_bias,
             "M_osc": M_osc, "b_osc": b_osc, "n_osc": len(osc),
             "b_pull": line["b"], "Fc_pull": line["Fc"], "pull_r2": line["r2"], "n_pull": line["n"],
@@ -791,7 +888,7 @@ def cmd_summary(a):
     _write_csv(out / "step1_summary.csv", step1)
     _write_csv(out / "step2_summary.csv", step2)
     _print_table(step1, ["robot", "pose", "axis", "M_kg", "b_Ns_per_m", "Fc_N", "Fs_N",
-                         "F_bias_N", "n_osc", "n_pull", "n_drift"],
+                         "Fs_above_N", "F_bias_N", "n_osc", "n_pull", "n_drift"],
                  "STEP 1 -- the robot's own impedance at the tip")
     ft = [r for r in step1 if r["n_ft"]]
     if ft:
