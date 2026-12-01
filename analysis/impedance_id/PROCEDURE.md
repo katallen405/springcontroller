@@ -147,13 +147,16 @@ record `/spring_balance/wrench`. UR3e: add it to the `ros2 bag record` line (ste
    - It prints the move (now / saved / target per joint, and how long) and asks before moving;
      `--dry-run` only prints. Paced at 0.3 rad/s on the joint with the furthest to go
      (`--max-vel`), at least 4 s.
-   - Wrist 3 turns without limit and picks up whole turns (2026-12-01 it read 2973.7 rad, ~473
-     turns, vs. 14.35 saved), so it goes to the equivalent angle nearest where it is now instead
-     of unwinding them. The other joints go to their saved angles.
+   - Wrist 3 turns without limit, so it's saved as its angle closest to 0 and goes to the
+     equivalent nearest where it is now (whole turns kept, never unwound). The other joints go
+     to their saved angles.
    - No collision check: hand on the E-stop, watch the whole move. The pendant's speed slider
      scales it.
-   - Needs the pendant in Remote Control. If the arm is in torque mode the script says so and
-     prints the switch-back command. (Sending a goal by hand in torque mode gets
+   - The robot must be fully on: mode **RUNNING** (powered, brakes released), not IDLE, and the
+     pendant in Remote Control. In IDLE the goal is accepted but nothing moves, and wrist 3 can
+     report a meaningless angle (2026-12-01: 2973.7 rad until powered on, then ~14.35 again).
+     The script checks the mode and refuses otherwise; in torque mode it prints the switch-back
+     command. (Sending a goal by hand in torque mode gets
      `Can't accept new action goals. Controller is not running.`; a move a joint can't keep up
      with aborts with `State tolerances failed`.)
 

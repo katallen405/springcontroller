@@ -9,6 +9,12 @@ One FollowJointTrajectory goal on scaled_joint_trajectory_controller (so
 position hold, not torque mode). Prints the planned move and asks before
 sending it. No collision check: hand on the E-stop.
 
+The robot has to be fully on: mode RUNNING (powered, brakes released), not
+IDLE. In IDLE the trajectory controller still accepts the goal but nothing
+moves, and wrist 3 can report a meaningless multi-turn angle (2026-12-01:
+2973.7 rad, back to ~14.35 once powered on). The script checks the mode
+with the driver's dashboard client and refuses otherwise.
+
 Wrist 3 turns without limit, so the saved angle is only meaningful within
 one turn: it goes to the equivalent angle nearest where it is now, instead
 of unwinding whatever turns it has picked up since the pose was saved. The
@@ -32,6 +38,7 @@ ROBOTS = {
         "joint_states": "/joint_states",
         "controller": "scaled_joint_trajectory_controller",
         "controller_manager": "/controller_manager",
+        "dashboard": "/dashboard_client",
         "continuous": {"wrist_3_joint"},
     },
 }
@@ -96,6 +103,8 @@ def main(argv=None):
     from sensor_msgs.msg import JointState
     from control_msgs.action import FollowJointTrajectory
     from controller_manager_msgs.srv import ListControllers
+    from ur_dashboard_msgs.msg import RobotMode
+    from ur_dashboard_msgs.srv import GetRobotMode
     from trajectory_msgs.msg import JointTrajectoryPoint
 
     rclpy.init()
@@ -138,6 +147,25 @@ def main(argv=None):
                 f"  ros2 control switch_controllers --activate {R['controller']} "
                 "--deactivate forward_effort_controller")
 
+        # Fully on? (IDLE: goal accepted, nothing moves.)
+        dash = node.create_client(GetRobotMode, f"{R['dashboard']}/get_robot_mode")
+        if dash.wait_for_service(timeout_sec=3.0):
+            fut = dash.call_async(GetRobotMode.Request())
+            rclpy.spin_until_future_complete(node, fut, timeout_sec=3.0)
+            m = fut.result()
+            if m is None or not m.success:
+                print("Warning: couldn't read the robot mode from the dashboard client.")
+            elif m.robot_mode.mode != RobotMode.RUNNING:
+                names = {v: k for k, v in vars(RobotMode).items()
+                         if k.isupper() and isinstance(v, int)}
+                raise SystemExit(
+                    f"Robot mode is {names.get(m.robot_mode.mode, m.robot_mode.mode)}, not "
+                    "RUNNING: power it on and release the brakes on the pendant "
+                    "(in IDLE the goal is accepted but nothing moves).")
+        else:
+            print(f"Warning: {R['dashboard']}/get_robot_mode not available; "
+                  "can't confirm the robot is powered on with brakes released.")
+
         if not a.yes and input("Move? Hand on the E-stop. [y/N] ").strip().lower() != "y":
             print("Not moved.")
             return 1
@@ -165,7 +193,10 @@ def main(argv=None):
         rclpy.spin_until_future_complete(node, res, timeout_sec=duration + 30.0)
         r = res.result()
         if r is None:
-            raise SystemExit("No result: check the arm and the driver's log.")
+            raise SystemExit(
+                f"No result after {duration + 30:.0f} s: the arm isn't following the goal. Check "
+                "the pendant (robot RUNNING, brakes released, Remote Control, speed slider "
+                "above 0) and the driver's log.")
         if r.result.error_code != 0:
             raise SystemExit(f"Move failed: error_code {r.result.error_code} "
                              f"{r.result.error_string}")
