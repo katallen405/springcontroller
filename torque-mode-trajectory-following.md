@@ -413,7 +413,7 @@ and are saved to `~/gen2_bags/step_test_<time>.json`.
 
 ```
 # robot launched (gen2_spring.launch.py start_bridge:=true), torque enabled,
-# arm at START (docs/gen2_hardware_test_procedure.md), hand on the E-STOP
+# arm at START (docs/gen2_hardware_test_procedure.md: procedure + run log), hand on the E-STOP
 ~/.springcontroller_venv/bin/python springcontroller/tools/stability_step_test.py
 #   --ladder 60:5,80:5   --axes z   --force 6   --no-prompt
 ```

@@ -211,7 +211,13 @@ b ≈ 2 · 0.00094 / 0.01 ≈ **0.19 N·m·s/rad** at 100 Hz.
 - Next on the arm: step responses at 60 → 80 → 100 N/m in x, y, z with the
   watchdog armed (`tools/stability_step_test.py`); compare overshoot and
   ringing frequency with the model, and refine the delay and friction from
-  that.
+  that. Procedure and run log:
+  [gen2_hardware_test_procedure.md](gen2_hardware_test_procedure.md).
+- First arm results (2026-12-01, START pose): 60/5 and 80/5 show no ringing
+  at all; the arm stops within a tick of the anchor. Friction dominates:
+  about 5 N to break away and about 1.1 N while moving, at the gripper.
+  Gravity compensation is about 0.7 N short (down). The model's Coulomb
+  0.3 N*m and viscous 0.3 are guesses; these give a first check.
 
 ## Reproducing
 
