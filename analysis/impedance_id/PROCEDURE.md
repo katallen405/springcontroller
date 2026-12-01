@@ -199,13 +199,18 @@ record `/spring_balance/wrench`. UR3e: add it to the `ros2 bag record` line (ste
 
 Before each test, put a label in the bag so `overview` knows what it was.
 
-**Once, in a spare terminal** (not the driver, springs or bag recorder ones), define a `label`
-shortcut. It lasts until that terminal is closed:
+**Use a spare terminal** (not the driver, springs or bag recorder ones), `ros_spring` first.
+The `label` shortcut is in `~/.bashrc` on the UR3e machine, so every new terminal has it
+(check: `type label`). Elsewhere, paste this once per terminal; it's split over lines on
+purpose, since a long one-liner can get broken by wrapping when copied:
 ```
-ros_spring
-label() { ros2 topic pub --once -w 1 /impedance_id/label std_msgs/msg/String "{data: '$*'}"; }
+label() {
+  ros2 topic pub --once -w 1 /impedance_id/label std_msgs/msg/String \
+    "{data: '$*'}"
+}
 ```
-Without the shortcut, the same thing in full:
+If `label start` prints `data=''` and then `{data: 'start'}: command not found`, the definition got
+split in the wrong place: paste it again. Without the shortcut, the same thing in full:
 `ros2 topic pub --once -w 1 /impedance_id/label std_msgs/msg/String "{data: 'drift +x'}"`.
 
 **Before each test,** type `label` and what you're about to do, wait for the prompt to come back
