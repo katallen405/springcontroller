@@ -473,7 +473,7 @@ Launch arguments:
 
 | Argument | Default | Description |
 |---|---|---|
-| `urdf_path` | *(required)* | URDF for pinocchio |
+| `urdf_path` | `""` | Fallback URDF for pinocchio, only used when nothing publishes `/robot_description` (the UR driver does) |
 | `config` | `config/springs.yaml` | Springs configuration YAML |
 | `armviz` | `false` | If `true`, also launch `armviz.py` (see [Visualization](#visualization)) |
 

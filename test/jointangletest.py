@@ -1,4 +1,4 @@
-#!/home/kat/ros_venv/bin/python3
+#!/home/kat/.springcontroller_venv/bin/python3
 import math
 import pinocchio as pin
 from pinocchio.visualize import MeshcatVisualizer

@@ -8,6 +8,7 @@ no ROS nodes, nothing joins the ROS graph) and runs fit + summary on it.
 """
 
 import csv
+import json
 import os
 import sys
 
@@ -213,6 +214,18 @@ def test_breakaway_force_from_sensor():
     assert r["Fs_measured"] == pytest.approx(Fs, rel=0.15)
 
 
+def test_breakaway_force_from_lagging_balance():
+    """The camera balance (30 Hz, 5-frame median) shows the peak late; the
+    balance window around the onset still finds Fs."""
+    Fs = 1.5
+    t, x, _, f = simulate(2.0, 5.0, Fc=Fs, F=lambda tt: min(tt, 1.6), T=3.0)
+    _, v, _ = derivs(x)
+    tb, fb = _balance_samples(t, f)
+    f_bal = np.interp(t, tb, fb)
+    r = idfit.fit_breakaway(t, v, f_bal, **impedance_id.BALANCE_WINDOW)
+    assert r["Fs_measured"] == pytest.approx(Fs, rel=0.10)
+
+
 # ── Stability (step 2) ────────────────────────────────────────────────────────
 
 def test_stability_settles():
@@ -349,24 +362,45 @@ def test_summary_tables():
 
 # ── End to end: synthetic UR3e bag -> fit -> summary ──────────────────────────
 
-def _write_ur3e_bag(path, segments):
+def _balance_samples(t, f, hz=30.0, window=5):
+    """What spring_balance_reader publishes for a force f(t): cord tension
+    (>= 0) sampled at `hz`, median of the last `window` frames."""
+    tb = np.arange(t[0], t[-1], 1.0 / hz)
+    raw = np.clip(np.interp(tb, t, f), 0.0, None)
+    med = np.array([np.median(raw[max(0, i - window + 1):i + 1]) for i in range(len(raw))])
+    return tb, med
+
+
+def _write_ur3e_bag(path, segments, spring_states=(), wrench=True, balance=False, labels=()):
     """
     segments: list of (t_offset, t, x_tangent, f_tangent or None). The tip
     moves along the shoulder-pan tangent: joint 1 = x / r, where r is the
     tip's distance from the base z axis; the wrench is that tangential
     force, expressed in the tool frame.
+    spring_states: (time, snapshot dict) pairs written as the
+    virtual_spring_node's JSON ~/spring_states.
+    wrench: write the wrist sensor (False: a robot without one, like the Gen2/Gen3).
+    balance: also write the camera spring balance (see _balance_samples).
+    labels: (time, text) pairs written as /impedance_id/label.
     """
     rosbag2_py = pytest.importorskip("rosbag2_py")
     from rclpy.serialization import serialize_message
     from geometry_msgs.msg import WrenchStamped
     from sensor_msgs.msg import JointState
+    from std_msgs.msg import String
 
     w = rosbag2_py.SequentialWriter()
     w.open(rosbag2_py.StorageOptions(uri=str(path), storage_id="mcap"),
            rosbag2_py.ConverterOptions("", ""))
-    for i, (name, typ) in enumerate([("/joint_states", "sensor_msgs/msg/JointState"),
-                                     (idbag.ROBOTS["ur3e"]["wrench"],
-                                      "geometry_msgs/msg/WrenchStamped")]):
+    topics = [("/joint_states", "sensor_msgs/msg/JointState"),
+              (idbag.SPRING_STATES_TOPIC, "std_msgs/msg/String")]
+    if wrench:
+        topics.append((idbag.ROBOTS["ur3e"]["wrench"], "geometry_msgs/msg/WrenchStamped"))
+    if balance:
+        topics.append((idbag.BALANCE_TOPIC, "geometry_msgs/msg/WrenchStamped"))
+    if labels:
+        topics.append((idbag.LABEL_TOPIC, "std_msgs/msg/String"))
+    for i, (name, typ) in enumerate(topics):
         try:
             meta = rosbag2_py.TopicMetadata(id=i, name=name, type=typ,
                                             serialization_format="cdr")
@@ -378,7 +412,21 @@ def _write_ur3e_bag(path, segments):
     P0, _ = idbag.make_fk("ur3e")(q_home[None])
     r = np.hypot(P0[0, 0], P0[0, 1])
     t_base = 1_700_000_000.0
+    for ts, text in labels:
+        w.write(idbag.LABEL_TOPIC, serialize_message(String(data=text)),
+                int((t_base + ts) * 1e9))
+    for ts, snap in spring_states:
+        w.write(idbag.SPRING_STATES_TOPIC, serialize_message(String(data=json.dumps(snap))),
+                int((t_base + ts) * 1e9))
     for t_off, t, x, f in segments:
+        if balance and f is not None:
+            for tb, fb in zip(*_balance_samples(t, f)):
+                stamp = t_base + t_off + tb
+                ws = WrenchStamped()
+                ws.header.stamp.sec, ws.header.stamp.nanosec = int(stamp), int((stamp % 1) * 1e9)
+                ws.header.frame_id = "spring_balance"
+                ws.wrench.force.z = float(fb)
+                w.write(idbag.BALANCE_TOPIC, serialize_message(ws), int(stamp * 1e9) + 2000)
         for ti, xi, fi in zip(t, x, f if f is not None else [None] * len(t)):
             q = q_home.copy()
             q[0] += xi / r
@@ -389,6 +437,8 @@ def _write_ur3e_bag(path, segments):
             js.position = q.tolist()
             ns = int(stamp * 1e9)
             w.write("/joint_states", serialize_message(js), ns)
+            if not wrench:
+                continue
             # wrench: tangential force (direction of increasing joint 1) in tool frame
             P, Rm = idbag.make_fk("ur3e")(q[None])
             tang = np.array([-P[0, 1], P[0, 0], 0.0])
@@ -401,6 +451,79 @@ def _write_ur3e_bag(path, segments):
             ws.wrench.force.x, ws.wrench.force.y, ws.wrench.force.z = f_tool.tolist()
             w.write(idbag.ROBOTS["ur3e"]["wrench"], serialize_message(ws), ns + 1000)
     del w
+
+
+# ── Poses and spring states ─────────────────────────────────────────────────
+
+def _prow(robot="gen3", pose="", q=None, test="pull"):
+    return {"robot": robot, "pose": pose, "test": test,
+            "_q0": None if q is None else np.asarray(q, dtype=float)}
+
+
+def test_assign_poses_groups_by_joint_angles():
+    a = [0.0, 0.5, 1.0, -1.0, 0.0, 0.3, 0.0]
+    near = [x + 0.05 for x in a]                       # same pose, drifted a bit
+    far = list(a)
+    far[1] += 0.6                                      # shoulder moved: new pose
+    wrapped = list(a)
+    wrapped[0] = 2 * np.pi - 0.05                      # continuous joint, = -0.05
+    rows = [_prow(q=a), _prow(q=near), _prow(q=far), _prow(q=wrapped),
+            _prow(robot="gen2", q=a)]
+    impedance_id.assign_poses(rows, 0.15)
+    assert [r["pose"] for r in rows] == ["P1", "P1", "P2", "P1", "P1"]
+    assert all(r["pose_source"] == "auto" for r in rows)
+
+
+def test_assign_poses_keeps_typed_names_and_never_reuses_them():
+    a = [0.0] * 7
+    b = [0.5] * 7
+    rows = [_prow(pose="P1", q=b), _prow(q=a), _prow(pose="home", q=a)]
+    impedance_id.assign_poses(rows, 0.15)
+    assert rows[0]["pose"] == "P1" and rows[0]["pose_source"] == "csv"
+    assert rows[1]["pose"] == "P2"                     # P1 is taken by the typed label
+    assert rows[2]["pose"] == "home"
+
+
+def _snap(*springs, on=True, scale=1.0):
+    return {"springs_on": on, "spring_scale": scale, "springs": list(springs)}
+
+
+def _spring(name, typ="VirtualSpring", k=100.0, d=0.0, enabled=True):
+    return {"name": name, "type": typ, "stiffness": k, "damping": d, "enabled": enabled}
+
+
+def test_test_spring_from_states():
+    one = idbag.test_spring_from_states(_snap(_spring("tip", k=80, d=2),
+                                              _spring("off", enabled=False)))
+    assert (one["k"], one["d"], one["active"], one["note"]) == (80, 2, ["tip"], "")
+    # mid-ramp: what's acting is the scaled value
+    assert idbag.test_spring_from_states(_snap(_spring("tip", k=80), scale=0.5))["k"] == 40
+    two = idbag.test_spring_from_states(_snap(_spring("a"), _spring("b")))
+    assert np.isnan(two["k"]) and "several position springs" in two["note"]
+    extra = idbag.test_spring_from_states(_snap(_spring("tip"), _spring("j7", "JointSpring")))
+    assert extra["k"] == 100 and "j7" in extra["note"]
+    assert idbag.test_spring_from_states(_snap(_spring("tip"), on=False))["active"] == []
+    assert "no spring_states" in idbag.test_spring_from_states(None)["note"]
+
+
+def test_springs_at_picks_latest_snapshot():
+    data = {"springs_t": np.array([0.0, 1.0, 2.0]), "springs": ["a", "b", "c"]}
+    assert idbag.springs_at(data, 1.5) == "b"
+    assert idbag.springs_at(data, -1.0) == "a"
+    assert idbag.springs_at({}, 1.0) is None
+
+
+def test_apply_spring_states_fills_k_and_flags_springs_left_on():
+    data = {"springs_t": np.array([0.0]), "springs": [_snap(_spring("tip", k=120, d=3))]}
+    osc = {"test": "oscillation", "start": "0", "end": "4", "k_test": "", "d_test": ""}
+    impedance_id.apply_spring_states(osc, data)
+    assert (osc["k_test"], osc["d_test"], osc["k_source"]) == (120, 3, "bag")
+    typed = {"test": "oscillation", "start": "0", "end": "4", "k_test": "50", "d_test": ""}
+    impedance_id.apply_spring_states(typed, data)
+    assert typed["k_test"] == "50" and typed["k_source"] == "csv"
+    drift = {"test": "drift", "start": "0", "end": "4", "k_test": "", "d_test": ""}
+    impedance_id.apply_spring_states(drift, data)
+    assert "springs on" in drift["spring_note"]
 
 
 def _ramp(t, on, off, rise=0.15):
@@ -439,20 +562,28 @@ def test_end_to_end_ur3e_bag(tmp_path):
     segs = [(0.0, t1, x1, np.zeros_like(t1))]
     off = 6.0
     for tp, xp, fp in pulls:
-        # continue from where the arm ended, as a real bag would
-        segs.append((off, tp, xp + segs[-1][2][-1], fp))
+        # put back at the test pose before each test, as the procedure says
+        segs.append((off, tp, xp, fp))
         off += 5.0
+    # the test spring is on for the oscillation, everything off for the pulls
+    spring_on = {"springs_on": True, "spring_scale": 1.0, "springs": [
+        {"name": "test_tip", "type": "VirtualSpring", "enabled": True,
+         "stiffness": K, "damping": 0.0}]}
+    spring_off = {"springs_on": False, "spring_scale": 0.0, "springs": spring_on["springs"]}
+    states = [(tt, spring_on) for tt in np.arange(0.0, 5.0, 0.1)]
+    states += [(tt, spring_off) for tt in np.arange(5.0, 21.0, 0.1)]
     bag = tmp_path / "ur3e_test_bag"
-    _write_ur3e_bag(bag, segs)
+    _write_ur3e_bag(bag, segs, states, balance=True)
 
     seg_csv = tmp_path / "segments.csv"
     with open(seg_csv, "w", newline="") as fh:
         wr = csv.writer(fh)
         wr.writerow(impedance_id.SEGMENT_COLUMNS)
-        wr.writerow([bag.name, "ur3e", "P1", "oscillation", 0.0, 5.0, "auto", "", K, 0, ""])
+        # pose, axis, k_test, d_test all blank: read from the bag
+        wr.writerow([bag.name, "ur3e", "", "oscillation", 0.0, 5.0, "", "", "", "", ""])
         for i in range(3):
             s0 = 6.0 + 5.0 * i
-            wr.writerow([bag.name, "ur3e", "P1", "pull", s0, s0 + 3.9, "auto", "", "", "", ""])
+            wr.writerow([bag.name, "ur3e", "", "pull", s0, s0 + 3.9, "", "", "", "", ""])
 
     out = tmp_path / "res"
     impedance_id.main(["fit", str(seg_csv), "--out", str(out)])
@@ -460,12 +591,20 @@ def test_end_to_end_ur3e_bag(tmp_path):
         res = list(csv.DictReader(fh))
     assert all(not r.get("error") for r in res), [r.get("error") for r in res]
     osc = res[0]
+    # filled in from the bag, not the CSV
+    assert osc["k_source"] == "bag" and float(osc["k_test"]) == K
+    assert float(osc["d_test"]) == 0.0
+    assert [r["pose"] for r in res] == ["P1"] * 4
+    assert all(r["pose_source"] == "auto" for r in res)
+    assert not any(r.get("spring_note") for r in res), [r.get("spring_note") for r in res]
     assert float(osc["M"]) == pytest.approx(M, rel=0.05)
     assert float(osc["b_robot"]) == pytest.approx(b, rel=0.15)
     assert float(osc["off_axis"]) < 0.1
     for r, Fp in zip(res[1:], forces):
-        assert r["has_wrench"] == "True"
+        assert r["has_wrench"] == "True" and r["force_source"] == "wrench"
         assert abs(float(r["F_measured"])) == pytest.approx(Fp, rel=0.05)
+        # the balance in the same bag, read on its own for the cross-check
+        assert float(r["bal_F"]) == pytest.approx(float(r["F_measured"]), rel=0.08)
     assert len(list((out / "plots").glob("*.png"))) == 4
 
     impedance_id.main(["summary", str(out / "results.csv")])
@@ -478,6 +617,54 @@ def test_end_to_end_ur3e_bag(tmp_path):
     assert float(s["ft_M"]) == pytest.approx(M, rel=0.15)
     assert float(s["ft_b"]) == pytest.approx(b, rel=0.15)
     assert s["osc_vs_ft_M_ok"] == "yes"
+    assert int(s["n_balance"]) == 3 and s["balance_vs_ft_ok"] == "yes"
+
+
+def test_end_to_end_spring_balance_without_wrist_sensor(tmp_path):
+    """A robot with no wrist sensor (Gen2/Gen3 style) and the camera balance
+    in the cord: breakaway and pull forces come from the bag, force_n blank."""
+    pytest.importorskip("rosbag2_py")
+    M, b, Fc = 1.5, 20.0, 1.5
+    forces = (3.0, 4.5, 6.0)
+    segs, off = [], 0.0
+    # breakaway: pull rises 1 N/s, the hand stops just past breaking free
+    tb_, xb_, _, fb_ = simulate(M, b, Fc=Fc, F=lambda tt: min(tt, 1.6), T=3.0, noise=5e-5)
+    segs.append((off, tb_, xb_, fb_))
+    off += 4.0
+    for Fp in forces:
+        tp, xp, _, fp = simulate(M, b, Fc=Fc, F=lambda tt, Fp=Fp: Fp * _ramp(tt, 0.5, 1.1),
+                                 T=4.0, noise=5e-5)
+        segs.append((off, tp, xp, fp))
+        off += 5.0
+    bag = tmp_path / "balance_bag"
+    _write_ur3e_bag(bag, segs, wrench=False, balance=True)
+
+    seg_csv = tmp_path / "segments.csv"
+    with open(seg_csv, "w", newline="") as fh:
+        wr = csv.writer(fh)
+        wr.writerow(impedance_id.SEGMENT_COLUMNS)
+        wr.writerow([bag.name, "ur3e", "", "breakaway", 0.0, 2.9, "", "", "", "", ""])
+        for i in range(3):
+            s0 = 4.0 + 5.0 * i
+            wr.writerow([bag.name, "ur3e", "", "pull", s0, s0 + 3.9, "", "", "", "", ""])
+
+    out = tmp_path / "res"
+    impedance_id.main(["fit", str(seg_csv), "--out", str(out)])
+    with open(out / "results.csv", newline="") as fh:
+        res = list(csv.DictReader(fh))
+    assert all(not r.get("error") for r in res), [r.get("error") for r in res]
+    assert all(r["force_source"] == "balance" and r["has_wrench"] == "False" for r in res)
+    assert not any(r.get("ft_M") for r in res)        # too slow for the force regression
+    assert float(res[0]["Fs_measured"]) == pytest.approx(Fc, rel=0.10)
+    for r, Fp in zip(res[1:], forces):
+        assert abs(float(r["F_measured"])) == pytest.approx(Fp, rel=0.08)
+
+    impedance_id.main(["summary", str(out / "results.csv")])
+    with open(out / "step1_summary.csv", newline="") as fh:
+        (s,) = list(csv.DictReader(fh))
+    assert float(s["Fs_N"]) == pytest.approx(Fc, rel=0.10)
+    assert float(s["b_pull"]) == pytest.approx(b, rel=0.10)
+    assert float(s["Fc_pull"]) == pytest.approx(Fc, abs=0.3)
 
 
 def test_overview_drafts_segments(tmp_path):
@@ -492,3 +679,97 @@ def test_overview_drafts_segments(tmp_path):
     assert len(rows) == 1
     assert float(rows[0]["start"]) < 0.6 < float(rows[0]["end"])
     assert (out / "ur3e_overview_overview.png").exists()
+
+
+# ── Test labels ───────────────────────────────────────────────────────────────
+
+def test_parse_label():
+    assert impedance_id.parse_label("pull 5N +x") == {
+        "notes": "pull 5N +x", "test": "pull", "force_n": "5", "axis_dir": "x"}
+    assert impedance_id.parse_label("Breakaway 4.5 N -y") == {
+        "notes": "Breakaway 4.5 N -y", "test": "breakaway", "force_n": "4.5", "axis_dir": "-y"}
+    assert impedance_id.parse_label("stability K80 D2 run 3") == {
+        "notes": "stability K80 D2 run 3", "test": "stability", "k_test": "80", "d_test": "2"}
+    # not a test name: notes only; "N" inside words doesn't count as newtons
+    assert impedance_id.parse_label("adjust cord, Nothing else") == {
+        "notes": "adjust cord, Nothing else"}
+    # a leading "label" (as recorded on 2026-11-30) is dropped; spelled-out directions
+    assert impedance_id.parse_label("label breakaway 2: negative y") == {
+        "notes": "breakaway 2: negative y", "test": "breakaway", "axis_dir": "-y"}
+
+
+def test_end_markers():
+    assert impedance_id.is_end_marker("label breakaway 2-done")
+    assert impedance_id.is_end_marker("breakaway 2: negative y done (minimal movement at 5N)")
+    assert impedance_id.is_end_marker("") and impedance_id.is_end_marker("label ")
+    assert not impedance_id.is_end_marker("label drift 1")
+
+
+def test_label_bursts_skips_unlabeled_moves():
+    wins = [(1.0, 2.0), (3.0, 4.0), (6.0, 7.0), (9.0, 10.0)]
+    # a label before burst 1; burst 2 (the move back) ends before the next
+    # label, so it gets none; two labels before burst 3 (the later wins);
+    # one sent during burst 4 (a hold merged into the move back) still
+    # counts; the end marker after it is ignored
+    labels = ["drift", "old", "pull 3N", "osc", "osc done"]
+    got = impedance_id.label_bursts(wins, [0.5, 4.5, 5.5, 9.5, 9.8], labels)
+    assert [labels[k] if k is not None else None for k in got] == \
+        ["drift", None, "pull 3N", "osc"]
+    # a label whose next burst is a minute later: that test didn't move
+    assert impedance_id.label_bursts([(70.0, 72.0)], [5.0], ["drift"]) == [None]
+
+
+def test_unmatched_label_rows_for_tests_that_never_moved():
+    labels_t = [10.0, 14.0, 30.0, 31.0]
+    labels = ["breakaway +y", "breakaway done", "pull 5N", "note to self"]
+    rows = impedance_id.unmatched_label_rows(labels_t, labels, used={2}, t_end=100.0)
+    # breakaway: from just before its label to the next label (the end
+    # marker); pull was used by a burst; "note to self" isn't a test
+    assert rows == [(9.5, 14.0, 0)]
+
+
+def test_overview_fills_tests_from_labels(tmp_path):
+    pytest.importorskip("rosbag2_py")
+    t, x, _, _ = simulate(1.5, 5.0, 80.0, x0=0.03, hold_until=0.5, T=5.0, noise=5e-5)
+    bag = tmp_path / "ur3e_labels"
+    _write_ur3e_bag(bag, [(0.0, t, x, None), (6.0, t, x, None)],
+                    labels=[(0.2, "oscillation K80 D0"), (6.2, "stability K112 D2")])
+    out = tmp_path / "ov"
+    impedance_id.main(["overview", str(bag), "--robot", "ur3e", "--out", str(out)])
+    with open(out / "ur3e_labels_segments.csv", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert [(r["test"], r["k_test"], r["d_test"], r["notes"]) for r in rows] == [
+        ("oscillation", "80", "0", "oscillation K80 D0"),
+        ("stability", "112", "2", "stability K112 D2")]
+
+
+def test_breakaway_that_never_moves_from_bag(tmp_path):
+    """Labeled breakaways where the arm doesn't move (UR3e at 5 N on
+    2026-11-30): overview still drafts a row from the label, and fit/summary
+    report Fs as above the largest force applied."""
+    pytest.importorskip("rosbag2_py")
+    t = np.arange(0.0, 6.0, DT)
+    x = RNG.normal(0, 2e-5, len(t))                     # holding still
+    f = np.array([4.0 * _ramp(ti, 1.0, 4.0, rise=1.5) for ti in t])   # to 4 N, no slip
+    bag = tmp_path / "ur3e_stuck"
+    _write_ur3e_bag(bag, [(0.0, t, x, f)], wrench=False, balance=True,
+                    labels=[(0.6, "label breakaway +y"), (5.0, "label breakaway done")])
+    out = tmp_path / "res"
+    impedance_id.main(["overview", str(bag), "--robot", "ur3e", "--out", str(out)])
+    with open(out / "ur3e_stuck_segments.csv", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 1
+    r = rows[0]
+    assert (r["test"], r["axis"], float(r["start"]), float(r["end"])) == ("breakaway", "y", 0.1, 5.0)
+    assert r["notes"].endswith("[no motion]")
+
+    impedance_id.main(["fit", str(out / "ur3e_stuck_segments.csv"), "--out", str(out)])
+    with open(out / "results.csv", newline="") as fh:
+        (res,) = list(csv.DictReader(fh))
+    assert res["moved"] == "False"
+    assert float(res["F_max_no_break"]) == pytest.approx(4.0, rel=0.05)
+    impedance_id.main(["summary", str(out / "results.csv")])
+    with open(out / "step1_summary.csv", newline="") as fh:
+        (s1,) = list(csv.DictReader(fh))
+    assert float(s1["Fs_above_N"]) == pytest.approx(4.0, rel=0.05)
+    assert s1["Fs_N"] == ""

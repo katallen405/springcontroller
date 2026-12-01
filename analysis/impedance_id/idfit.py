@@ -230,12 +230,14 @@ def fit_drift(t, x, v, threshold: float = DEFAULT_MOTION_THRESHOLD,
 # ── Test 2: breakaway ─────────────────────────────────────────────────────────
 
 def fit_breakaway(t, v, f=None, threshold: float = DEFAULT_MOTION_THRESHOLD,
-                  pre_s: float = 0.1):
+                  pre_s: float = 0.1, post_s: float = 0.0):
     """
     Moment the arm starts moving under a slowly increasing pull. With a
-    measured force f(t) (UR3e), Fs = the largest |f| in the pre_s before
-    that moment. Without one, Fs comes from the gauge reading in the
-    segments CSV, and this only confirms the arm did break away.
+    measured force f(t) (UR3e wrist sensor, or the spring balance), Fs =
+    the largest |f| from pre_s before that moment to post_s after it
+    (post_s > 0 for a lagging, filtered force like the camera balance's).
+    Without one, Fs comes from the gauge reading in the segments CSV, and
+    this only confirms the arm did break away.
     """
     t = np.asarray(t, dtype=float)
     i0 = detect_onset(t, v, threshold)
@@ -245,7 +247,7 @@ def fit_breakaway(t, v, f=None, threshold: float = DEFAULT_MOTION_THRESHOLD,
     out["onset_s"] = float(t[i0])
     if f is not None:
         f = np.asarray(f, dtype=float)
-        sel = (t >= t[i0] - pre_s) & (t <= t[i0])
+        sel = (t >= t[i0] - pre_s) & (t <= t[i0] + post_s)
         if sel.any():
             out["Fs_measured"] = float(np.max(np.abs(f[sel])))
     return out
