@@ -18,7 +18,8 @@ What it does:
      attachment point). Springs back on, holding where the arm is.
   3. With FollowAnchorPath goals (position only, rotation free): above the
      pick spot (--approach, 8 cm) -> record the spring's vertical pull ->
-     straight down -> check it got there -> close -> check it holds an
+     straight down -> get within --reach-tol (pushing the anchor past the
+     spot, a little at a time, while friction holds the arm short) -> close -> check it holds an
      object -> payload on (--object-mass) or lift and weigh it -> above the
      place spot -> down -> check -> open -> payload off -> lift.
   Every step is printed and logged to /rosout as "pick_place: ...", so
@@ -116,6 +117,52 @@ def object_mass(fz_before: float, fz_after: float, max_kg: float = 1.0,
     return m, f"measured {m * 1000:.0f} g"
 
 
+def creep_end(target, gripper, stiffness: float, max_pull_n: float, max_push: float,
+              max_down: float) -> np.ndarray:
+    """Where to creep the anchor to, past `target` along the remaining error,
+    to pull a gripper that friction holds short of it the rest of the way:
+    the pull at the end (stiffness x anchor-to-gripper) is at most
+    `max_pull_n`, the anchor at most `max_push` past the target and at most
+    `max_down` below it (near the table)."""
+    target, gripper = np.asarray(target, float), np.asarray(gripper, float)
+    err = target - gripper
+    n = float(np.linalg.norm(err))
+    if n == 0.0:
+        return target.copy()
+    d = min(max_push, max(0.0, max_pull_n / stiffness - n))
+    end = target + d * err / n
+    end[2] = max(end[2], target[2] - max_down)
+    return end
+
+
+class CreepWatch:
+    """Watches the gripper while the anchor creeps past the spot (call at
+    ~50 Hz with the time): "arrived" once within `tol` -- or once its speed
+    towards the spot would bring it there within `lead_s`, so the brake
+    (cancel the goal: the follower holds the anchor where the gripper is)
+    starts before it gets there, not after; "away" if it moves `away_m`
+    further from the spot than its closest so far."""
+
+    def __init__(self, target, tol: float, away_m: float = 0.01, lead_s: float = 0.15):
+        self.target = np.asarray(target, float)
+        self.tol, self.away_m, self.lead_s = tol, away_m, lead_s
+        self.closest = np.inf
+        self._last = None
+
+    def update(self, gripper, t: float):
+        err = float(np.linalg.norm(np.asarray(gripper, float) - self.target))
+        closing = 0.0
+        if self._last is not None and t > self._last[0]:
+            closing = (self._last[1] - err) / (t - self._last[0])     # m/s towards the spot
+        self._last = (t, err)
+        self.closest = min(self.closest, err)
+        if err <= self.tol or err - max(closing, 0.0) * self.lead_s <= self.tol:
+            return "arrived"
+        if err > self.closest + self.away_m:
+            return "away"
+        return None
+
+
 # ── ROS runner ────────────────────────────────────────────────────────────────
 
 class Stop(Exception):
@@ -130,6 +177,8 @@ def run(args) -> int:
     from rclpy.time import Time
     from builtin_interfaces.msg import Duration
     from geometry_msgs.msg import Point
+    from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+    from rcl_interfaces.srv import GetParameters, SetParameters
     from std_msgs.msg import String
     from std_srvs.srv import SetBool, Trigger
     from tf2_ros import Buffer, TransformListener
@@ -151,7 +200,10 @@ def run(args) -> int:
                                        "/spring_trajectory_controller/follow_anchor_path")
             self.lock = threading.Lock()
             self.grip_status, self.grip_stamp = None, 0.0
-            self.torque, self.fz = None, []
+            self.torque, self.fz, self.stiffness = None, [], None
+            self.limits0 = None
+            self.params = self.create_client(SetParameters, f"{sn}/set_parameters")
+            self.get_params = self.create_client(GetParameters, f"{sn}/get_parameters")
             self.create_subscription(String, "/gen2_torque_control/gripper_status",
                                      self._grip_cb, 10)
             self.create_subscription(String, "/gen2_torque_control/status",
@@ -164,7 +216,11 @@ def run(args) -> int:
                 self.grip_status, self.grip_stamp = json.loads(msg.data), time.monotonic()
 
         def _state_cb(self, msg):
-            anchor = json.loads(msg.data).get("anchor") or {}
+            state = json.loads(msg.data)
+            trk = (state.get("springs") or {}).get("tracking") or {}
+            if trk.get("stiffness"):
+                self.stiffness = float(trk["stiffness"])
+            anchor = state.get("anchor") or {}
             if anchor.get("force") is not None:
                 with self.lock:
                     self.fz.append((time.monotonic(), anchor["force"][2]))
@@ -218,36 +274,146 @@ def run(args) -> int:
                 raise Stop(f"set_payload refused: {res.message}")
             self.log(res.message)
 
-        def move(self, step):
+        def goto(self, name, point, duration):
             if not self.action.wait_for_server(timeout_sec=5.0):
                 raise Stop("FollowAnchorPath server not available.")
             goal = FollowAnchorPath.Goal()
             goal.header.frame_id = args.base_frame
-            goal.points = [Point(x=step.point[0], y=step.point[1], z=step.point[2])]
-            goal.times = [Duration(sec=int(step.duration),
-                                   nanosec=int((step.duration % 1) * 1e9))]
+            goal.points = [Point(x=float(point[0]), y=float(point[1]), z=float(point[2]))]
+            goal.times = [Duration(sec=int(duration), nanosec=int((duration % 1) * 1e9))]
             handle = self.wait(self.action.send_goal_async(goal), 5.0, "the action server")
             if not handle.accepted:
-                raise Stop(f"Goal '{step.name}' was rejected.")
+                raise Stop(f"Goal '{name}' was rejected.")
             self.goal = handle
-            res = self.wait(handle.get_result_async(), step.duration + 40.0, "the trajectory")
+            res = self.wait(handle.get_result_async(), duration + 40.0, "the trajectory")
             self.goal = None
             r = res.result
             if r.error_code != 0:
-                raise Stop(f"'{step.name}' ended with: {r.error_string}")
+                raise Stop(f"'{name}' ended with: {r.error_string}")
+            return r
+
+        def move(self, step):
+            r = self.goto(step.name, step.point, step.duration)
             self.log(f"{step.name}: done. {r.active_springs}")
             if step.check_reach:
-                end = time.monotonic() + 5.0
-                while True:
-                    err = float(np.linalg.norm(self.gripper_point() - step.point))
-                    if err <= args.reach_tol:
-                        self.log(f"{step.name}: gripper within {err * 100:.1f} cm")
-                        break
-                    if time.monotonic() > end:
-                        raise Stop(f"After '{step.name}' the gripper is {err * 100:.1f} cm from "
-                                   f"the spot (allowed {args.reach_tol * 100:.1f} cm; "
-                                   "--reach-tol to relax). Not grasping/releasing.")
-                    time.sleep(0.1)
+                self.reach(step)
+
+        def reach(self, step):
+            """Get the gripper within --reach-tol of the spot. Friction holds it
+            short (2026-12-01: 2-3 N, i.e. 3-5 cm at 60 N/m), so push the anchor
+            past the spot along the remaining error, --push-step at a time,
+            until the arm breaks free and gets there; then the anchor goes back
+            to the spot, where the arm stays (friction again)."""
+            target = np.asarray(step.point, float)
+            k = self.stiffness or 60.0
+            offset = np.zeros(3)
+            time.sleep(0.5)                                  # let it come to rest
+            err0 = float(np.linalg.norm(self.gripper_point() - target))
+            if err0 <= args.reach_tol:
+                self.log(f"{step.name}: gripper within {err0 * 100:.1f} cm")
+                return
+            self.raise_limits()
+            try:
+                self._push(step, target, k, offset, err0)
+            finally:
+                self.restore_limits()
+
+        PUSH_LIMITS = ("trajectory_spring.pause_force_n",
+                       "trajectory_spring.goal_force_tolerance_n")
+
+        def raise_limits(self):
+            """Let the pull exceed the pause limit and goal tolerance while
+            pushing (restored after); needs the node's live limits."""
+            if self.limits0 is None:
+                self.limits0 = self.read_params(self.PUSH_LIMITS)
+            self.set_params({self.PUSH_LIMITS[0]: 50.0, self.PUSH_LIMITS[1]: 10.0})
+
+        def restore_limits(self):
+            if self.limits0 is not None:
+                self.set_params(self.limits0)
+                self.limits0 = None
+
+        def set_params(self, values):
+            req = SetParameters.Request()
+            for name, v in values.items():
+                req.parameters.append(Parameter(name=name, value=ParameterValue(
+                    type=ParameterType.PARAMETER_DOUBLE, double_value=float(v))))
+            res = self.call(self.params, req, "virtual_spring_node set_parameters")
+            bad = [r.reason for r in res.results if not r.successful]
+            if bad:
+                raise Stop(f"virtual_spring_node refused {list(values)}: {bad} "
+                           "(springcontroller rebuilt?)")
+
+        def read_params(self, names):
+            res = self.call(self.get_params, GetParameters.Request(names=list(names)),
+                            "virtual_spring_node get_parameters")
+            if any(v.type != ParameterType.PARAMETER_DOUBLE for v in res.values):
+                raise Stop(f"virtual_spring_node has no {names} (rebuilt?)")
+            return {n: v.double_value for n, v in zip(names, res.values)}
+
+        def _push(self, step, target, k, offset, err0):
+            end_t = time.monotonic() + args.push_timeout
+            largest = 0.0
+            anchor = target.copy()          # a finished descent holds the anchor at the spot
+            while True:
+                grip = self.gripper_point()
+                if np.linalg.norm(grip - target) <= args.reach_tol:
+                    break
+                end = creep_end(target, grip, k, args.push_force, args.push_max,
+                                args.push_down)
+                d = float(np.linalg.norm(end - target))
+                if d < 0.002 or time.monotonic() > end_t:
+                    err = float(np.linalg.norm(grip - target))
+                    raise Stop(f"After '{step.name}' the gripper is {err * 100:.1f} cm from "
+                               f"the spot even creeping the anchor {largest * 100:.1f} cm "
+                               f"past it (allowed {args.reach_tol * 100:.1f} cm; --reach-tol, "
+                               "--push-force, --push-down to relax). Not grasping/releasing.")
+                largest = max(largest, d)
+                # Anchor from the spot to `end` at --push-speed, watched at 50 Hz;
+                # cancelling holds the anchor where the gripper is.
+                outcome = self.creep(end, float(np.linalg.norm(end - anchor)) / args.push_speed,
+                                     CreepWatch(target, args.reach_tol))
+                anchor = end if outcome is None else self.gripper_point()   # braked: held there
+                if outcome == "away":
+                    raise Stop(f"While pushing to '{step.name}' the gripper moved away from "
+                               "the spot; stopped (holding where it is).")
+                time.sleep(0.3)             # let it stop; the loop re-checks and re-aims
+            time.sleep(0.3)
+            err = float(np.linalg.norm(self.gripper_point() - target))
+            self.log(f"{step.name}: gripper within {err * 100:.1f} cm after creeping the "
+                     f"anchor up to {largest * 100:.1f} cm past the spot "
+                     f"({err0 * 100:.1f} cm short before)")
+
+        def creep(self, end, duration, watch):
+            """Anchor from where it is to `end` in `duration` (one goal), cancelled
+            as soon as `watch` says arrived/away. Returns that, or None if it ran out."""
+            if not self.action.wait_for_server(timeout_sec=5.0):
+                raise Stop("FollowAnchorPath server not available.")
+            goal = FollowAnchorPath.Goal()
+            goal.header.frame_id = args.base_frame
+            duration = max(duration, 0.3)
+            goal.points = [Point(x=float(end[0]), y=float(end[1]), z=float(end[2]))]
+            goal.times = [Duration(sec=int(duration), nanosec=int((duration % 1) * 1e9))]
+            handle = self.wait(self.action.send_goal_async(goal), 5.0, "the action server")
+            if not handle.accepted:
+                raise Stop("The push goal was rejected.")
+            self.goal = handle
+            result = handle.get_result_async()
+            outcome = None
+            while not result.done():
+                outcome = watch.update(self.gripper_point(), time.monotonic())
+                if outcome:
+                    self.wait(handle.cancel_goal_async(), 5.0, "the goal cancel")
+                    break
+                time.sleep(0.02)
+            self.wait(result, duration + 40.0, "the push goal")
+            self.goal = None
+            if outcome is None:
+                r = result.result().result
+                if r.error_code != 0:
+                    raise Stop(f"The push goal ended with: {r.error_string}")
+                outcome = watch.update(self.gripper_point(), time.monotonic())
+            return outcome
 
     rclpy.init()
     node = Runner()
@@ -405,6 +571,15 @@ def main(argv=None) -> int:
     ap.add_argument("--speed", type=float, default=0.05, help="m/s between spots (0.05)")
     ap.add_argument("--descent-speed", type=float, default=0.02, help="m/s down/up (0.02)")
     ap.add_argument("--reach-tol", type=float, default=0.015, help="m (0.015)")
+    ap.add_argument("--push-force", type=float, default=6.0,
+                    help="N: most spring pull while pushing past friction at the spots "
+                         "(6; breakaway is ~5 N, the force cap 10)")
+    ap.add_argument("--push-max", type=float, default=0.06, help="m: most anchor push (0.06)")
+    ap.add_argument("--push-down", type=float, default=0.015,
+                    help="m: most anchor push below a spot, towards the table (0.015)")
+    ap.add_argument("--push-speed", type=float, default=0.01,
+                    help="m/s the anchor creeps past a spot (0.01)")
+    ap.add_argument("--push-timeout", type=float, default=12.0, help="s (12)")
     ap.add_argument("--grip-timeout", type=float, default=5.0, help="s (5)")
     ap.add_argument("--max-payload", type=float, default=1.0,
                     help="kg; weighed masses above this are ignored (1.0)")
