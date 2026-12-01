@@ -10,7 +10,8 @@ position hold, not torque mode). Prints the planned move and asks before
 sending it. No collision check: hand on the E-stop.
 
 The robot has to be fully on: mode RUNNING (powered, brakes released), not
-IDLE. In IDLE the trajectory controller still accepts the goal but nothing
+IDLE, with the driver's program running on it (speed scaling > 0; it isn't
+if the driver was started while the robot was IDLE). In IDLE the trajectory controller still accepts the goal but nothing
 moves, and wrist 3 can report a meaningless multi-turn angle (2026-12-01:
 2973.7 rad, back to ~14.35 once powered on). The script checks the mode
 with the driver's dashboard client and refuses otherwise.
@@ -39,6 +40,8 @@ ROBOTS = {
         "controller": "scaled_joint_trajectory_controller",
         "controller_manager": "/controller_manager",
         "dashboard": "/dashboard_client",
+        "speed_scaling": "/speed_scaling_state_broadcaster/speed_scaling",
+        "resend_program": "/io_and_status_controller/resend_robot_program",
         "continuous": {"wrist_3_joint"},
     },
 }
@@ -101,6 +104,7 @@ def main(argv=None):
     from rclpy.action import ActionClient
     from rclpy.node import Node
     from sensor_msgs.msg import JointState
+    from std_msgs.msg import Float64
     from control_msgs.action import FollowJointTrajectory
     from controller_manager_msgs.srv import ListControllers
     from ur_dashboard_msgs.msg import RobotMode
@@ -112,11 +116,14 @@ def main(argv=None):
     try:
         # Current joint angles
         msgs = []
-        node.create_subscription(JointState, R["joint_states"], msgs.append, 10)
+        js_sub = node.create_subscription(JointState, R["joint_states"], msgs.append, 10)
         for _ in range(50):
             if msgs:
                 break
             rclpy.spin_once(node, timeout_sec=0.1)
+        # Joint states come at 500 Hz; left subscribed they swamp this
+        # single-threaded node and its service/action replies time out.
+        node.destroy_subscription(js_sub)
         if not msgs:
             raise SystemExit(f"No {R['joint_states']} in 5 s: is the UR driver running?")
         js = msgs[-1]
@@ -138,8 +145,10 @@ def main(argv=None):
         if not cm.wait_for_service(timeout_sec=3.0):
             raise SystemExit("controller_manager not reachable: is the UR driver running?")
         fut = cm.call_async(ListControllers.Request())
-        rclpy.spin_until_future_complete(node, fut, timeout_sec=3.0)
-        states = {c.name: c.state for c in fut.result().controller} if fut.result() else {}
+        rclpy.spin_until_future_complete(node, fut, timeout_sec=10.0)
+        if fut.result() is None:
+            raise SystemExit("controller_manager didn't answer list_controllers in 10 s.")
+        states = {c.name: c.state for c in fut.result().controller}
         if states.get(R["controller"]) != "active":
             raise SystemExit(
                 f"{R['controller']} is {states.get(R['controller'], 'not loaded')}: the arm is "
@@ -151,7 +160,7 @@ def main(argv=None):
         dash = node.create_client(GetRobotMode, f"{R['dashboard']}/get_robot_mode")
         if dash.wait_for_service(timeout_sec=3.0):
             fut = dash.call_async(GetRobotMode.Request())
-            rclpy.spin_until_future_complete(node, fut, timeout_sec=3.0)
+            rclpy.spin_until_future_complete(node, fut, timeout_sec=10.0)
             m = fut.result()
             if m is None or not m.success:
                 print("Warning: couldn't read the robot mode from the dashboard client.")
@@ -165,6 +174,27 @@ def main(argv=None):
         else:
             print(f"Warning: {R['dashboard']}/get_robot_mode not available; "
                   "can't confirm the robot is powered on with brakes released.")
+
+        # Speed scaling 0 = the driver's program isn't running on the robot (or
+        # the pendant slider is at 0): goals are accepted and never progress.
+        # Happens when the driver was started while the robot was still IDLE.
+        scaling = []
+        sc_sub = node.create_subscription(Float64, R["speed_scaling"],
+                                          lambda m: scaling.append(m.data), 10)
+        for _ in range(30):
+            if scaling:
+                break
+            rclpy.spin_once(node, timeout_sec=0.1)
+        node.destroy_subscription(sc_sub)
+        if not scaling:
+            print(f"Warning: no {R['speed_scaling']}; can't confirm the robot program is running.")
+        elif scaling[-1] <= 0.0:
+            raise SystemExit(
+                "Speed scaling is 0: the driver's program isn't running on the robot (usual "
+                "after starting the driver while the robot was IDLE), or the pendant's speed "
+                "slider is at 0. Start the program (doesn't move the arm):\n"
+                f"  ros2 service call {R['resend_program']} std_srvs/srv/Trigger\n"
+                "or restart start_robot.launch.py now that the robot is on.")
 
         if not a.yes and input("Move? Hand on the E-stop. [y/N] ").strip().lower() != "y":
             print("Not moved.")
@@ -184,7 +214,7 @@ def main(argv=None):
         goal.trajectory.points = [pt]
 
         send = client.send_goal_async(goal)
-        rclpy.spin_until_future_complete(node, send, timeout_sec=5.0)
+        rclpy.spin_until_future_complete(node, send, timeout_sec=10.0)
         handle = send.result()
         if handle is None or not handle.accepted:
             raise SystemExit("Goal rejected (see the driver's log).")

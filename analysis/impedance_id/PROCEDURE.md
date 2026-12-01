@@ -155,8 +155,11 @@ record `/spring_balance/wrench`. UR3e: add it to the `ros2 bag record` line (ste
    - The robot must be fully on: mode **RUNNING** (powered, brakes released), not IDLE, and the
      pendant in Remote Control. In IDLE the goal is accepted but nothing moves, and wrist 3 can
      report a meaningless angle (2026-12-01: 2973.7 rad until powered on, then ~14.35 again).
-     The script checks the mode and refuses otherwise; in torque mode it prints the switch-back
-     command. (Sending a goal by hand in torque mode gets
+     Power on **before** starting the driver: started while IDLE, the driver's program never runs
+     on the robot, and every move hangs (speed scaling 0) until
+     `ros2 service call /io_and_status_controller/resend_robot_program std_srvs/srv/Trigger`.
+     The script checks the mode and speed scaling and refuses otherwise; in torque mode it prints
+     the switch-back command. (Sending a goal by hand in torque mode gets
      `Can't accept new action goals. Controller is not running.`; a move a joint can't keep up
      with aborts with `State tolerances failed`.)
 
