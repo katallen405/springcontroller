@@ -102,7 +102,8 @@ def analyse_step(t, pos, start, target, t_move_end: float, settle_mm: float = 2.
     """Step response from gripper samples (t, xyz); start = gripper at send.
 
     travel_pct: how far it got along the step at rest, % of the step.
-    static_mm: distance from the target at rest (friction holds it short).
+    short_mm: how far short of the target it rests, along the step
+        (negative: past it). Up vs down differences show a gravity error.
     overshoot_pct: furthest travel past the target, % of the step.
     settle_s: time after the anchor stopped until the gripper stays within
         settle_mm of where it comes to rest (None: still moving at the end).
@@ -134,7 +135,7 @@ def analyse_step(t, pos, start, target, t_move_end: float, settle_mm: float = 2.
         hz = float(f[np.argmax(np.abs(np.fft.rfft(x))[1:]) + 1])
     return {"step_mm": round(size * 1000, 1),
             "travel_pct": round(float((rest - start) @ u) / size * 100, 1),
-            "static_mm": round(float(np.linalg.norm(rest - target)) * 1000, 1),
+            "short_mm": round((size - float((rest - start) @ u)) * 1000, 1),
             "overshoot_pct": round(overshoot, 1),
             "settle_s": None if settle is None else round(settle, 2),
             "ring_mm": round(ring, 2), "ring_hz": round(hz, 1)}
@@ -324,7 +325,8 @@ def run(args) -> int:
                 a.update(label=mv["label"], duration_s=round(dur, 2), result=res.error_code)
                 level["steps"].append(a)
                 node.log(f"  {mv['label']:8}: {a['step_mm']:5.0f} mm in {dur:.1f} s, travel "
-                         f"{a['travel_pct']:5.1f} %, rests {a['static_mm']:5.1f} mm short, "
+                         f"{a['travel_pct']:5.1f} %, rests {abs(a['short_mm']):5.1f} mm "
+                         f"{'short' if a['short_mm'] >= 0 else 'past'}, "
                          f"overshoot {a['overshoot_pct']:4.1f} %, settle {a['settle_s']} s, "
                          f"ring {a['ring_mm']:.2f} mm @ {a['ring_hz']} Hz")
                 if node.trips() > trips0:

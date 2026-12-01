@@ -80,7 +80,7 @@ def test_damped_step_settles_quickly_without_overshoot():
     a = st.analyse_step(T, response("damped", T), A, B, 1.2)
     assert a["overshoot_pct"] == 0.0 and a["travel_pct"] > 99
     assert a["settle_s"] is not None and a["settle_s"] < 0.2
-    assert a["ring_mm"] < 0.5 and a["static_mm"] < 0.5
+    assert a["ring_mm"] < 0.5 and abs(a["short_mm"]) < 0.5
 
 
 def test_overshoot_is_measured():
@@ -98,7 +98,7 @@ def test_sustained_ringing_never_settles_and_its_frequency_is_found():
 
 def test_stuck_arm_reads_as_static_error_not_ringing():
     a = st.analyse_step(T, response("stuck", T, step=0.015), A, [0.015, 0, 0], 0.3)
-    assert a["travel_pct"] < 10 and a["static_mm"] > 13
+    assert a["travel_pct"] < 10 and a["short_mm"] > 13
     assert a["ring_mm"] < 0.1 and a["ring_hz"] == 0.0
     assert a["settle_s"] is not None             # it's at rest, just short
 
@@ -106,7 +106,7 @@ def test_stuck_arm_reads_as_static_error_not_ringing():
 def test_stopping_short_is_static_error():
     a = st.analyse_step(T, response("short", T), A, B, 1.2)
     assert a["travel_pct"] == pytest.approx(60, abs=1)
-    assert a["static_mm"] == pytest.approx(20, abs=0.5)
+    assert a["short_mm"] == pytest.approx(20, abs=0.5)
     assert a["overshoot_pct"] == 0.0
 
 
@@ -121,3 +121,12 @@ def test_cli_rejects_bad_arguments():
                  ["--max-step", "0.5"]):
         with pytest.raises(SystemExit):
             st.main(argv)
+
+
+def test_resting_past_the_target_is_negative():
+    # 2026-12-01 down moves: gravity carried the arm ~6 mm past the start
+    pos = np.stack([np.minimum(T / 1.2, 1.0) * 0.077 + np.where(T > 1.2, 0.0066, 0),
+                    0 * T, 0 * T], axis=1)
+    a = st.analyse_step(T, pos, A, [0.077, 0, 0], 1.2)
+    assert a["short_mm"] == pytest.approx(-6.6, abs=0.1)
+    assert a["overshoot_pct"] == pytest.approx(8.6, abs=0.2)
