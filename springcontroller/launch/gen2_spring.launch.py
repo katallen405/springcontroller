@@ -34,12 +34,14 @@ Differences from gen3_spring.launch.py
 
 import os
 import re
+from datetime import datetime
 
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
     ExecuteProcess,
     IncludeLaunchDescription,
+    LogInfo,
     SetEnvironmentVariable,
     TimerAction,
 )
@@ -298,9 +300,19 @@ def generate_launch_description():
         )],
     )
 
+    # Name the bag ourselves (same rosbag2_<timestamp> pattern ros2 bag
+    # would pick) so the full path can be logged -- ros2 bag doesn't print
+    # it when it auto-names.
+    bag_name = datetime.now().strftime("rosbag2_%Y_%m_%d-%H_%M_%S")
+    log_bag_path = LogInfo(
+        msg=["Recording rosbag to ", LaunchConfiguration("rosbag_dir"), "/", bag_name],
+        condition=IfCondition(LaunchConfiguration("record_rosbag")),
+    )
     record_rosbag = ExecuteProcess(
         cmd=[
             "ros2", "bag", "record",
+            # Relative to cwd (rosbag_dir).
+            "-o", bag_name,
             # Unbuffered so a hard-killed recorder still leaves a readable
             # bag -- same reasoning as gen3_spring.launch.py.
             "--max-cache-size", "0",
@@ -343,5 +355,6 @@ def generate_launch_description():
         load_collision_scene,
         meshcat_server_process,
         armviz_process,
+        log_bag_path,
         record_rosbag,
     ])
